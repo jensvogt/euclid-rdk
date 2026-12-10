@@ -161,7 +161,11 @@ and trusts a zero only for 10 s (`zero_count_trust`). Also: `list_queues`, `get_
 session's namespace; an ERN always works.
 
 `ListQueuesRequest::match_type` says how `prefix` is matched (`MatchType::Prefix`, the default
-when unset, `EndsWith`, `Contains` or `Regex`); a bad regex is a 400. A service in the
+when unset, `EndsWith`, `Contains` or `Regex`); a bad regex is a 400. `get_queue_count(prefix,
+match_type, include_internal)` answers how many queues that filter matches (the `total` of a
+one-row `list-queues`), with the filter echoed back. `ListMessagesRequest` takes the same
+`prefix`/`match_type` over message bodies - `MatchType::Regex` with `"DLI417"` finds the messages
+mentioning DLI417 - and every message of the queue is tested, so it is slow on a large one. A service in the
 middle of a chain hands the received `Message::system_attributes` on in
 `SendMessageRequest::system_attributes`, so a correlation id identifies the whole chain.
 `delete_queue_if_empty` refuses (409) a queue that still holds messages or has deliveries on their
@@ -193,7 +197,8 @@ so subscribers must be idempotent), tags, `set_topic_max_message_length`, `purge
 
 `ListTopicsRequest::match_type` says how `prefix` is matched (`MatchType::Prefix`, the default
 when unset, `EndsWith`, `Contains` or `Regex`); the text is taken literally for all but `Regex`,
-and a bad regex is a 400. `purge_topic_with(ern, true)` answers 202 at once with the
+and a bad regex is a 400. `get_topic_count(prefix, match_type)` answers how many topics that
+filter matches, with the filter echoed back. `purge_topic_with(ern, true)` answers 202 at once with the
 messages the topic held when the purge was taken on. `Topic::send`/`resend` are lifetime totals
 that, unlike `messages`, do not fall on a purge.
 
