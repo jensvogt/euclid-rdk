@@ -592,8 +592,9 @@ but rustls rejects a self-signed leaf used as its own trust anchor.
 
 ## Releasing
 
-Releases are cut by [release-please](https://github.com/googleapis/release-please) from
-[Conventional Commits](https://www.conventionalcommits.org/) on `master`: a `feat:`/`fix:` commit
-opens or updates a release PR that bumps the version in `Cargo.toml` and `CHANGELOG.md`. Merging
-it tags the release, and the `publish` job uploads the crate to crates.io (needs the
-`CARGO_REGISTRY_TOKEN` repository secret).
+Every merge into `master` is a release, as for euclid-pdk. The `release` workflow runs the tests,
+works out the next version from the [Conventional Commits](https://www.conventionalcommits.org/)
+merged since the last `euclid-rdk-v*` tag (`.github/scripts/release.py`) - while on 0.x a breaking
+change bumps the minor version and anything else the patch - writes it into `Cargo.toml`,
+`Cargo.lock` and `CHANGELOG.md`, pushes a `chore(release)` commit with the tag, publishes the crate
+to crates.io (needs the `CARGO_REGISTRY_TOKEN` repository secret) and creates the GitHub release.
