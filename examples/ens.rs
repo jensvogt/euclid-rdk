@@ -12,6 +12,8 @@ async fn main() -> euclid_rdk::Result<()> {
     let url = std::env::var("EUCLID_URL").unwrap_or_else(|_| "https://localhost:5566".into());
     let ens = Euclid::for_server(url).ens().await?;
 
+    println!("topics: {}", ens.get_topic_count("", None).await?.count);
+
     let topics = ens
         .list_topics(&ListTopicsRequest {
             page_size: 50,

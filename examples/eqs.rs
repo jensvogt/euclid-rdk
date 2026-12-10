@@ -7,12 +7,15 @@
 //! With a queue name or ERN, also shows that queue and peeks at its first messages without consuming them.
 
 use euclid_rdk::eqs::{ListMessagesRequest, ListQueuesRequest};
-use euclid_rdk::Euclid;
+use euclid_rdk::{Euclid, MatchType};
 
 #[tokio::main]
 async fn main() -> euclid_rdk::Result<()> {
     let url = std::env::var("EUCLID_URL").unwrap_or_else(|_| "https://localhost:5566".into());
     let eqs = Euclid::for_server(url).eqs().await?;
+
+    let dead_letter = eqs.get_queue_count("dlq$", Some(MatchType::Regex), false).await?;
+    println!("dead letter queues: {}", dead_letter.count);
 
     let queues = eqs.list_queues(&ListQueuesRequest::default()).await?;
     println!("queues ({} total):", queues.total);
