@@ -232,6 +232,11 @@ Listings of buckets and objects match `prefix` literally from the start by defau
 `create_bucket_with(&CreateBucketRequest { internal: true, .. })` creates a bucket hidden from the
 start. `delete_objects` with no keys sends nothing - to the server that would mean the whole bucket.
 `set_bucket_versioning`/`set_bucket_max_versions` cap the non-current versions kept per key.
+`get_bucket_count(prefix, match_type, include_internal)` counts buckets under the same filter;
+`count_objects_matching` counts objects by prefix or regex (`get_object_count` is the cheap stored
+total). `exists_object(bucket, key)` answers `false` for a missing key but an error for a missing
+bucket. `copy_bucket` creates a bucket configured like another and copies its objects in the
+background - follow it with `get_copy_job`/`wait_for_copy_job`.
 
 Also available: bucket tags, priority, stop/start, encryption, rename/purge,
 `copy_object`/`move_object`/`rename_object`, object attributes (`Variant`), subscriptions
