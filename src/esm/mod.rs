@@ -131,12 +131,8 @@ impl Esm {
         };
         let answer = self.client.call_value("list-buckets", &request).await?;
         let Some(count) = answer.get("total").and_then(Value::as_u64) else {
-            return Err(Error::service(
-                "esm",
-                "list-buckets",
-                200,
-                format!("get-bucket-count: the server's answer carries no total: {answer}"),
-            ));
+            let message = format!("get-bucket-count: the server's answer carries no total: {answer}");
+            return Err(Error::Json(serde::de::Error::custom(message)));
         };
         let filtered = !prefix.is_empty();
         Ok(GetBucketCountResponse {

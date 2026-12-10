@@ -1047,6 +1047,7 @@ async fn get_bucket_count_asks_list_buckets_for_one_page_and_echoes_the_filter()
 
     // An answer without a total is not read as zero.
     let err = esm.get_bucket_count("ph", None, false).await.unwrap_err();
+    assert!(matches!(err, Error::Json(_)), "{err:?}");
     assert!(err.to_string().contains("carries no total"), "{err}");
 }
 
