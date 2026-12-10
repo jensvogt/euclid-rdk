@@ -354,6 +354,11 @@ let eag = session.eag();                      // administrator-only: others get 
 eag.create_route("produkte", "/api/produkte", "my-app").await?;
 eag.create_module_route("login", "/api/login", "eam", "login").await?;   // one origin, no CORS
 eag.set_route_active("produkte", false).await?;                          // stop exposing it, keep it
+eag.copy_route(&CopyRouteRequest {                                       // same route, another path
+    changes: RouteRequest { path: Some("/api/v2/produkte".into()), ..Default::default() },
+    ..CopyRouteRequest::new("produkte", "produkte-v2")
+}).await?;
+eag.rename_route("produkte", "produkte-v1").await?;                      // its ERN moves with the name
 
 let listeners = eag.list_listeners().await?;
 ```
@@ -364,8 +369,11 @@ application or to one euclid module action - or, for an upload route
 into an ESM bucket itself. `update_route(&RouteRequest { .. })` changes only the fields given, and
 the same struct with `create_route_with` sets methods, namespace, `RouteAuthentication`, `active`,
 a per-route backend `timeout` and an upload route's key prefix, size limit, part size and content
-types. `list_routes(prefix)` covers the session's namespace; `list_routes_with(&ListRoutesRequest
-{ .. })` adds a `match_type` (a `MatchType`). `list_listeners`
+types. `copy_route` creates a route from an existing one with only the named changes (it has to
+differ in path, methods or namespace); `rename_route` changes only the route ID, refusing a route
+an application's `euclid/` folder declares. `list_routes(prefix)` lists the session's namespace by
+route ID prefix; `list_routes_with(&ListRoutesRequest { .. })` adds a `match_type` (a
+`MatchType`). `list_listeners`
 reports what is configured and, through `serving`, whether anything is bound. Also: `get_route`,
 `delete_route`.
 
