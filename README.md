@@ -515,13 +515,21 @@ let eds = session.eds();                      // or Euclid::for_server(url).eds(
 eds.create_zone(&CreateZoneRequest::new("corp.example")).await?;   // gets SOA + NS on its own
 eds.put_record(&PutRecordRequest::new("corp.example", "www", "A", ["10.0.0.5", "10.0.0.6"])).await?;
 eds.put_record(&PutRecordRequest { ttl: 300, ..PutRecordRequest::new("corp.example", "@", "MX", ["10 mail.corp.example"]) }).await?;
+eds.update_record(&UpdateRecordRequest {                            // swap one address, keep the rest
+    remove_values: vec!["10.0.0.5".into()],
+    add_values: vec!["10.0.0.7".into()],
+    ..UpdateRecordRequest::new("corp.example", "www", "A")
+}).await?;
+eds.update_zone(&UpdateZoneRequest { ttl: Some(600), ..UpdateZoneRequest::new("corp.example") }).await?;
 let records = eds.list_records(&ListRecordsRequest::new("corp.example")).await?;
 let answer = eds.get_answer("www.corp.example", None).await?;      // None = A; rcode NOERROR/NXDOMAIN/REFUSED
 eds.delete_record("corp.example", Some("www"), "A").await?;
 let removed = eds.delete_zone("corp.example").await?;               // record sets deleted with it
 ```
 
-`put_record` replaces every record of one type at one name in one step. Zone names are unique
+`put_record` replaces every record of one type at one name in one step; `update_record` changes
+part of a set - its TTL, values removed (first, each has to be there) and values added - without
+resending the rest. `update_zone` changes a zone's TTL or description, only what is set. Zone names are unique
 across the installation; another account's zone answers 404, like a missing one. `get_answer`
 shows what the DNS port (UDP/TCP 1053 by default) would answer, without needing a DNS client.
 
