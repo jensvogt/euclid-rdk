@@ -1158,7 +1158,9 @@ async fn count_objects_sends_a_match_type_only_when_asked_and_refuses_an_ignored
     let server = MockServer::start().await;
     let esm = esm(&server).await;
     Mock::given(header("x-euclid-action", "count-objects"))
-        .and(body_json(json!({ "ern": BUCKET, "prefix": "in/", "includeDirectories": false })))
+        .and(body_json(
+            json!({ "ern": BUCKET, "prefix": "in/", "includeDirectories": false }),
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "ern": BUCKET, "prefix": "in/", "includeDirectories": false, "count": 5,
             "matchType": "", "source": "count"
