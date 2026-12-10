@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use euclid_rdk::ens::{ListMessagesRequest, ListTopicsRequest, PublishMessageRequest, Variant, RETENTION_FOREVER};
-use euclid_rdk::{Eam, Ens, Error};
+use euclid_rdk::{Eam, Ens, Error, MatchType};
 use serde_json::{json, Value};
 use wiremock::matchers::{header, method};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -553,4 +553,82 @@ async fn purge_topic_answered_with_an_empty_body_is_a_finished_purge() {
     assert_eq!(answer.ern.as_deref(), Some(TOPIC));
     assert!(!answer.is_async);
     ens.purge_topic(TOPIC).await.unwrap();
+}
+
+#[tokio::test]
+async fn get_topic_count_asks_list_topics_for_one_page_and_returns_its_total() {
+    let server = MockServer::start().await;
+    let ens = ens(&server, true).await;
+    let seen = mount(
+        &server,
+        "list-topics",
+        json!({ "metadata": { "accountId": "000000000000", "region": "eu-central-1", "user": "jvo" },
+                "topics": [{ "name": "orders" }], "total": 17 }),
+    )
+    .await;
+
+    let answer = ens.get_topic_count("^ord", Some(MatchType::Regex)).await.unwrap();
+    // One topic per page, not none: a page size of zero means "no paging" and would send every
+    // topic back just to read the total.
+    assert_eq!(
+        body(&seen),
+        json!({ "prefix": "^ord", "matchType": "regex", "pageSize": 1, "pageIndex": 0,
+                "sortColumn": "name", "sortDirection": "asc" })
+    );
+    assert_eq!(answer.count, 17);
+    assert_eq!(answer.prefix.as_deref(), Some("^ord"));
+    assert_eq!(answer.match_type, Some(MatchType::Regex));
+    assert_eq!(answer.metadata.unwrap().user.as_deref(), Some("jvo"));
+}
+
+#[tokio::test]
+async fn get_topic_count_without_a_filter_echoes_none() {
+    let server = MockServer::start().await;
+    let ens = ens(&server, true).await;
+    let seen = mount(&server, "list-topics", json!({ "topics": [], "total": 0 })).await;
+
+    let answer = ens.get_topic_count("", None).await.unwrap();
+    let sent = body(&seen);
+    assert_eq!(sent["prefix"], "");
+    assert!(sent.get("matchType").is_none(), "{sent}");
+    assert_eq!(answer.count, 0);
+    assert_eq!(answer.prefix, None);
+    assert_eq!(answer.match_type, None);
+    assert_eq!(answer.metadata, None);
+}
+
+#[tokio::test]
+async fn get_topic_count_echoes_a_bare_prefix_as_prefix_matched() {
+    let server = MockServer::start().await;
+    let ens = ens(&server, true).await;
+    mount(&server, "list-topics", json!({ "topics": [], "total": 3 })).await;
+
+    let answer = ens.get_topic_count("ord", None).await.unwrap();
+    assert_eq!(answer.prefix.as_deref(), Some("ord"));
+    assert_eq!(answer.match_type, Some(MatchType::Prefix));
+    assert_eq!(answer.count, 3);
+}
+
+#[tokio::test]
+async fn get_topic_count_refuses_an_answer_without_a_total() {
+    let server = MockServer::start().await;
+    let ens = ens(&server, true).await;
+    mount(&server, "list-topics", json!({ "topics": [] })).await;
+
+    let err = ens.get_topic_count("", None).await.unwrap_err();
+    assert!(matches!(err, Error::Json(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn get_topic_count_with_a_bad_regex_is_a_service_error() {
+    let server = MockServer::start().await;
+    let ens = ens(&server, true).await;
+    Mock::given(method("POST"))
+        .and(header("x-euclid-action", "list-topics"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({ "message": "invalid regex" })))
+        .mount(&server)
+        .await;
+
+    let err = ens.get_topic_count("(", Some(MatchType::Regex)).await.unwrap_err();
+    assert!(matches!(err, Error::Service { status: 400, .. }), "{err:?}");
 }

@@ -121,6 +121,31 @@ impl CreateZoneRequest {
     }
 }
 
+/// Body of `update-zone`: only the fields set are sent, and only those change.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateZoneRequest {
+    /// The zone's apex.
+    pub name: String,
+    /// The new default TTL in seconds, 1 or more - unlike on create, 0 does not mean "the
+    /// default" and is refused with 400.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<u64>,
+    /// The new description; `Some("")` clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl UpdateZoneRequest {
+    /// A change to `name` that changes nothing yet - set `ttl`, `description` or both.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+}
+
 /// Prefix filter and paging for `list-zones`. The default lists every zone, unpaged.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -192,6 +217,53 @@ impl PutRecordRequest {
             record_type: record_type.into(),
             ttl: 0,
             values: values.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// Body of `update-record`: part of an existing record set changed, the rest left as it is.
+/// `remove_values` are taken out before `add_values` are added; `ttl` is sent only when set.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateRecordRequest {
+    /// The zone's apex.
+    pub zone: String,
+    /// The owner name, as for [`PutRecordRequest::name`]. Defaults to `"@"`.
+    pub name: String,
+    /// The type mnemonic of the record set to change.
+    #[serde(rename = "type")]
+    pub record_type: String,
+    /// The new TTL in seconds; `Some(0)` puts the set back to the zone's. `None` leaves it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<u64>,
+    /// Values to add, in presentation form. One already in the set is not added twice.
+    pub add_values: Vec<String>,
+    /// Values to remove. Each has to be in the set (400 otherwise).
+    pub remove_values: Vec<String>,
+}
+
+impl Default for UpdateRecordRequest {
+    fn default() -> Self {
+        Self {
+            zone: String::new(),
+            name: "@".into(),
+            record_type: String::new(),
+            ttl: None,
+            add_values: Vec::new(),
+            remove_values: Vec::new(),
+        }
+    }
+}
+
+impl UpdateRecordRequest {
+    /// A change to the `record_type` set at `name` in `zone` that changes nothing yet - set `ttl`,
+    /// `add_values`, `remove_values` or a combination.
+    pub fn new(zone: impl Into<String>, name: impl Into<String>, record_type: impl Into<String>) -> Self {
+        Self {
+            zone: zone.into(),
+            name: name.into(),
+            record_type: record_type.into(),
+            ..Default::default()
         }
     }
 }

@@ -61,6 +61,7 @@ Euclid::for_server(url)
     .password("secret")
     .namespace("prod")                  // activate a namespace after login
     .ca_cert_path("/path/to/ca.crt")    // extra CA cert, alongside the system roots
+    .request_timeout(Duration::from_secs(60)) // per request; default 30 s, like euclid-cli --timeout
     .credentials_file("/tmp/creds")     // cache elsewhere ...
     .no_cache()                         // ... or not at all
     .login()
@@ -70,6 +71,9 @@ Euclid::for_server(url)
 If `/usr/local/euclid/etc/euclid_cert.crt` (euclid-cli's default) or `/etc/euclid/euclid_cert.crt`
 exists, it is trusted automatically;
 `no_ca_cert()` opts out.
+
+Above 60 seconds, the gateway's own limit (`euclid.gateway.http.backend-timeout-seconds`) has to be
+raised as well, or a slow request gets the gateway's 504 instead of the client's timeout.
 
 An installation that federates its logins to an OpenID Connect or SAML 2.0 identity provider is
 signed into through a browser, as `euclid-cli eam login --oidc` / `--saml` do. A listener is bound on a
@@ -114,6 +118,18 @@ let check = session.check_permission(&CheckPermissionRequest {
     user_id: "bob".into(), target: "ens".into(), action: "publish-message".into(),
     namespace: "prod".into(), ..Default::default()
 }).await?;
+```
+
+A user or group can be copied under a new name - grants and group memberships (or members) come
+along, access keys, federated identity and sessions do not:
+
+```rust
+let copy = session.copy_user(&CopyUserRequest {
+    user_id: "jens".into(), new_user_id: "jens2".into(),
+    password: "s3cret".into(), email: "jens2@example.com".into(),   // the email must be unused
+}).await?;
+println!("{} grants, {} groups", copy.grants, copy.groups);
+let group = session.copy_user_group("editors", "editors-2027").await?;   // name or ERN
 ```
 
 Also available: `register` (returns the stored user, ERN included), `delete_user`, `reset_password`,
@@ -161,7 +177,11 @@ and trusts a zero only for 10 s (`zero_count_trust`). Also: `list_queues`, `get_
 session's namespace; an ERN always works.
 
 `ListQueuesRequest::match_type` says how `prefix` is matched (`MatchType::Prefix`, the default
-when unset, `EndsWith`, `Contains` or `Regex`); a bad regex is a 400. A service in the
+when unset, `EndsWith`, `Contains` or `Regex`); a bad regex is a 400. `get_queue_count(prefix,
+match_type, include_internal)` answers how many queues that filter matches (the `total` of a
+one-row `list-queues`), with the filter echoed back. `ListMessagesRequest` takes the same
+`prefix`/`match_type` over message bodies - `MatchType::Regex` with `"DLI417"` finds the messages
+mentioning DLI417 - and every message of the queue is tested, so it is slow on a large one. A service in the
 middle of a chain hands the received `Message::system_attributes` on in
 `SendMessageRequest::system_attributes`, so a correlation id identifies the whole chain.
 `delete_queue_if_empty` refuses (409) a queue that still holds messages or has deliveries on their
@@ -193,7 +213,8 @@ so subscribers must be idempotent), tags, `set_topic_max_message_length`, `purge
 
 `ListTopicsRequest::match_type` says how `prefix` is matched (`MatchType::Prefix`, the default
 when unset, `EndsWith`, `Contains` or `Regex`); the text is taken literally for all but `Regex`,
-and a bad regex is a 400. `purge_topic_with(ern, true)` answers 202 at once with the
+and a bad regex is a 400. `get_topic_count(prefix, match_type)` answers how many topics that
+filter matches, with the filter echoed back. `purge_topic_with(ern, true)` answers 202 at once with the
 messages the topic held when the purge was taken on. `Topic::send`/`resend` are lifetime totals
 that, unlike `messages`, do not fall on a purge.
 
@@ -232,13 +253,18 @@ Listings of buckets and objects match `prefix` literally from the start by defau
 `create_bucket_with(&CreateBucketRequest { internal: true, .. })` creates a bucket hidden from the
 start. `delete_objects` with no keys sends nothing - to the server that would mean the whole bucket.
 `set_bucket_versioning`/`set_bucket_max_versions` cap the non-current versions kept per key.
+`get_bucket_count(prefix, match_type, include_internal)` counts buckets under the same filter;
+`count_objects_matching` counts objects by prefix or regex (`get_object_count` is the cheap stored
+total). `exists_object(bucket, key)` answers `false` for a missing key but an error for a missing
+bucket. `copy_bucket` creates a bucket configured like another and copies its objects in the
+background - follow it with `get_copy_job`/`wait_for_copy_job`.
 
 Also available: bucket tags, priority, stop/start, encryption, rename/purge,
 `copy_object`/`move_object`/`rename_object`, object attributes (`Variant`), subscriptions
 (`BucketEvent::parse` for delivered events), `upload_directory`/`download_bucket`, and the raw
 multipart calls (`create_upload`, `upload_part`, `complete_upload`, `abort_upload`, ...). Failed
 parts are retried on 5xx/connection errors; a part that fails for good aborts the upload. Byte
-transfers use a 120 s timeout (`with_transfer_timeout`), JSON calls 10 s.
+transfers use a 120 s timeout (`with_transfer_timeout`), JSON calls 30 s (`request_timeout` on the login).
 
 ### EKV key-value tables
 
@@ -354,6 +380,11 @@ let eag = session.eag();                      // administrator-only: others get 
 eag.create_route("produkte", "/api/produkte", "my-app").await?;
 eag.create_module_route("login", "/api/login", "eam", "login").await?;   // one origin, no CORS
 eag.set_route_active("produkte", false).await?;                          // stop exposing it, keep it
+eag.copy_route(&CopyRouteRequest {                                       // same route, another path
+    changes: RouteRequest { path: Some("/api/v2/produkte".into()), ..Default::default() },
+    ..CopyRouteRequest::new("produkte", "produkte-v2")
+}).await?;
+eag.rename_route("produkte", "produkte-v1").await?;                      // its ERN moves with the name
 
 let listeners = eag.list_listeners().await?;
 ```
@@ -364,8 +395,11 @@ application or to one euclid module action - or, for an upload route
 into an ESM bucket itself. `update_route(&RouteRequest { .. })` changes only the fields given, and
 the same struct with `create_route_with` sets methods, namespace, `RouteAuthentication`, `active`,
 a per-route backend `timeout` and an upload route's key prefix, size limit, part size and content
-types. `list_routes(prefix)` covers the session's namespace; `list_routes_with(&ListRoutesRequest
-{ .. })` adds a `match_type` (a `MatchType`). `list_listeners`
+types. `copy_route` creates a route from an existing one with only the named changes (it has to
+differ in path, methods or namespace); `rename_route` changes only the route ID, refusing a route
+an application's `euclid/` folder declares. `list_routes(prefix)` lists the session's namespace by
+route ID prefix; `list_routes_with(&ListRoutesRequest { .. })` adds a `match_type` (a
+`MatchType`). `list_listeners`
 reports what is configured and, through `serving`, whether anything is bound. Also: `get_route`,
 `delete_route`.
 
@@ -507,13 +541,21 @@ let eds = session.eds();                      // or Euclid::for_server(url).eds(
 eds.create_zone(&CreateZoneRequest::new("corp.example")).await?;   // gets SOA + NS on its own
 eds.put_record(&PutRecordRequest::new("corp.example", "www", "A", ["10.0.0.5", "10.0.0.6"])).await?;
 eds.put_record(&PutRecordRequest { ttl: 300, ..PutRecordRequest::new("corp.example", "@", "MX", ["10 mail.corp.example"]) }).await?;
+eds.update_record(&UpdateRecordRequest {                            // swap one address, keep the rest
+    remove_values: vec!["10.0.0.5".into()],
+    add_values: vec!["10.0.0.7".into()],
+    ..UpdateRecordRequest::new("corp.example", "www", "A")
+}).await?;
+eds.update_zone(&UpdateZoneRequest { ttl: Some(600), ..UpdateZoneRequest::new("corp.example") }).await?;
 let records = eds.list_records(&ListRecordsRequest::new("corp.example")).await?;
 let answer = eds.get_answer("www.corp.example", None).await?;      // None = A; rcode NOERROR/NXDOMAIN/REFUSED
 eds.delete_record("corp.example", Some("www"), "A").await?;
 let removed = eds.delete_zone("corp.example").await?;               // record sets deleted with it
 ```
 
-`put_record` replaces every record of one type at one name in one step. Zone names are unique
+`put_record` replaces every record of one type at one name in one step; `update_record` changes
+part of a set - its TTL, values removed (first, each has to be there) and values added - without
+resending the rest. `update_zone` changes a zone's TTL or description, only what is set. Zone names are unique
 across the installation; another account's zone answers 404, like a missing one. `get_answer`
 shows what the DNS port (UDP/TCP 1053 by default) would answer, without needing a DNS client.
 

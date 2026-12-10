@@ -102,6 +102,47 @@ impl Esm {
         self.client.call("list-buckets", request).await
     }
 
+    /// Counts the buckets of the session's account and namespace whose name matches `prefix` the
+    /// way `match_type` says (`None` for a plain prefix match; an empty `prefix` counts every
+    /// bucket) - the counterpart of `euclid-cli esm get-bucket-count`.
+    ///
+    /// There is no count operation of its own: this is the `total` that `list-buckets` already
+    /// answers with, which the server counts under the filter independently of the page. One
+    /// bucket per page is asked for rather than none, since a page size of zero means "no paging"
+    /// and would send every bucket back. An answer without a total is an error rather than read
+    /// as zero.
+    ///
+    /// Euclid's own buckets are left out unless `include_internal` is set, and that is honoured
+    /// for EAM administrators only - the same rule [`list_buckets`](Self::list_buckets) follows.
+    /// An unknown match type or a regex that does not compile is refused with 400.
+    pub async fn get_bucket_count(
+        &self,
+        prefix: &str,
+        match_type: Option<MatchType>,
+        include_internal: bool,
+    ) -> Result<GetBucketCountResponse> {
+        let request = ListBucketsRequest {
+            prefix: prefix.into(),
+            match_type,
+            page_size: 1,
+            page_index: 0,
+            include_internal,
+            ..Default::default()
+        };
+        let answer = self.client.call_value("list-buckets", &request).await?;
+        let Some(count) = answer.get("total").and_then(Value::as_u64) else {
+            let message = format!("get-bucket-count: the server's answer carries no total: {answer}");
+            return Err(Error::Json(serde::de::Error::custom(message)));
+        };
+        let filtered = !prefix.is_empty();
+        Ok(GetBucketCountResponse {
+            prefix: filtered.then(|| prefix.to_owned()),
+            match_type: filtered.then(|| match_type.unwrap_or_default()),
+            include_internal,
+            count,
+        })
+    }
+
     /// The ERN of the bucket called `name`.
     pub async fn get_bucket_ern(&self, name: &str) -> Result<String> {
         self.client
@@ -115,6 +156,31 @@ impl Esm {
         match self.get_bucket_ern(name).await {
             Ok(_) => Ok(true),
             Err(Error::Service { status: 404, .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the object at `key` exists in `bucket` (a name or an ERN). The key is matched
+    /// exactly.
+    ///
+    /// Three answers, not two: `true`, `false`, or an error when the question could not be
+    /// answered. A bucket that is not there is the third, not `false` - "no" about a mistyped
+    /// bucket name is the wrong answer, and a caller would go on to upload, or to report a file
+    /// missing, on the strength of it. So the bucket is looked up first, and its 404 returned as
+    /// an error. The object is then looked up by its record, without its bytes, so the cost is
+    /// the same whatever its size. An object still being uploaded (409) counts as not there: it
+    /// has no bytes to read yet.
+    pub async fn exists_object(&self, bucket: &str, key: &str) -> Result<bool> {
+        // The object is looked up by the bucket's ERN, literally: a bucket named rather than given
+        // by ERN would otherwise never be found to hold anything.
+        let found = self.get_bucket(bucket).await?;
+        let bucket_ern = found
+            .ern
+            .filter(|ern| !ern.is_empty())
+            .unwrap_or_else(|| bucket.to_owned());
+        match self.get_object_size(&bucket_ern, key).await {
+            Ok(_) => Ok(true),
+            Err(Error::Service { status: 404 | 409, .. }) => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -133,10 +199,63 @@ impl Esm {
         self.client.call("get-bucket-size", &json!({ "ern": ern })).await
     }
 
+    /// Gives a bucket another name. Nothing is copied and no object moves: what changes is the
+    /// name, and with it everything that spells it out - the bucket's ERN, every object's ERN and
+    /// reference to it, every subscription watching it and, outside ESM, every application, grant
+    /// and API gateway upload route naming it. The answer says how many of each were rewritten,
+    /// and carries the new ERN; nothing answers to the old one afterwards.
+    ///
+    /// Refused if the new name is taken, if a transfer server is serving the bucket, or if an
+    /// application's `euclid/` folder declares it (its next apply would create the old one again).
     pub async fn rename_bucket(&self, ern: &str, new_name: &str) -> Result<RenameBucketResponse> {
         self.client
             .call("rename-bucket", &json!({ "ern": ern, "newName": new_name }))
             .await
+    }
+
+    /// Creates a bucket configured like an existing one - its encryption key, versioning,
+    /// lifecycle rules, priority, tags and internal flag - and copies every object into it.
+    /// `bucket` is the source's name or ERN; the new bucket is created beside it in its namespace.
+    ///
+    /// The bucket exists as soon as this returns; the objects follow in the background, and the
+    /// answer carries a [`job_id`](CopyBucketResponse::job_id) for
+    /// [`get_copy_job`](Self::get_copy_job) or [`wait_for_copy_job`](Self::wait_for_copy_job).
+    /// The copy survives an ESM restart: another instance carries on where it stopped.
+    ///
+    /// Objects share their file with the original through a hard link where both are on one
+    /// disk. Only current objects are copied: not their earlier versions, and not objects the
+    /// lifecycle rules have archived (restore those first). An object already in the new bucket is
+    /// never overwritten. With `notify`, each copied object is announced to the new bucket's
+    /// subscribers; off, a copy of a million objects raises no events. Refused with 409 when a
+    /// bucket of the new name already exists.
+    pub async fn copy_bucket(&self, bucket: &str, new_name: &str, notify: bool) -> Result<CopyBucketResponse> {
+        self.client
+            .call(
+                "copy-bucket",
+                &json!({ "ern": bucket, "newName": new_name, "notify": notify }),
+            )
+            .await
+    }
+
+    /// How a bucket copy started by [`copy_bucket`](Self::copy_bucket) is getting on, or how it
+    /// went. A finished copy can be asked after for a week; after that, or for a copy into a
+    /// bucket the caller may not see, it is a 404.
+    pub async fn get_copy_job(&self, job_id: &str) -> Result<CopyJobResponse> {
+        self.client.call("get-copy-job", &json!({ "jobId": job_id })).await
+    }
+
+    /// Asks after a copy job every `poll_interval` until it is no longer running, and returns how
+    /// it ended - `"FINISHED"` or `"FAILED"` in [`state`](CopyJobResponse::state), with the reason
+    /// in [`error`](CopyJobResponse::error). A failed copy is an answer, not an `Err`; a failed
+    /// request is.
+    pub async fn wait_for_copy_job(&self, job_id: &str, poll_interval: Duration) -> Result<CopyJobResponse> {
+        loop {
+            let job = self.get_copy_job(job_id).await?;
+            if !job.is_running() {
+                return Ok(job);
+            }
+            tokio::time::sleep(poll_interval).await;
+        }
     }
 
     /// Marks a bucket internal (hidden from ordinary listings) or not.
@@ -381,6 +500,11 @@ impl Esm {
     /// Checks one page of the bucket's objects, in key order after `after_key` (empty to start),
     /// against their files on disk. `limit` (1 to 100000) is left to the server's default of
     /// 10000 when `None`. Page on with the answer's `next_key` until it comes back empty.
+    ///
+    /// The bytes of an object reported here are gone; what to do with it is to delete it with
+    /// [`delete_object`](Self::delete_object) and have it sent again - what
+    /// `euclid-cli esm verify-objects --delete` does page by page for the problems of the kinds
+    /// it is given (`"empty"` and `"missing"` by default).
     pub async fn verify_objects(
         &self,
         bucket_ern: &str,
@@ -511,21 +635,64 @@ impl Esm {
         self.client.call("rename-object", &body).await
     }
 
+    /// The bucket's stored object count: a running total kept as objects come and go and
+    /// recomputed periodically by the monitoring module. One document read whatever the bucket
+    /// holds, always the whole bucket, and never the directory markers. To count under a prefix,
+    /// or with the markers, use [`count_objects`](Self::count_objects) - what
+    /// `euclid-cli esm get-object-count` does with `--exact`, `--prefix` or
+    /// `--include-directories`.
     pub async fn get_object_count(&self, bucket_ern: &str) -> Result<GetObjectCountResponse> {
         self.client
             .call("get-object-count", &json!({ "ern": bucket_ern, "prefix": "" }))
             .await
     }
 
-    /// Counts the objects under `prefix` (empty for all), optionally counting directories too.
+    /// Counts the objects whose key starts with `prefix` (empty for the whole bucket), optionally
+    /// counting the markers that stand for directories too. Exact at the moment of asking;
+    /// [`source`](CountObjectsResponse::source) says whether the figure came from the bucket's
+    /// running totals or from counting.
     pub async fn count_objects(
         &self,
         bucket_ern: &str,
         prefix: &str,
         include_directories: bool,
     ) -> Result<CountObjectsResponse> {
-        let body = json!({ "ern": bucket_ern, "prefix": prefix, "includeDirectories": include_directories });
-        self.client.call("count-objects", &body).await
+        self.count_objects_matching(bucket_ern, prefix, None, include_directories)
+            .await
+    }
+
+    /// [`count_objects`](Self::count_objects) with `prefix` matched the way `match_type` says -
+    /// the same as [`list_objects`](Self::list_objects); `None` is a plain prefix match and is not
+    /// sent. The whole bucket is answered from its running totals; a prefix or an expression is
+    /// counted, and an expression that does not start with `^` and a literal looks at every key,
+    /// so it is slow on a large bucket.
+    ///
+    /// An ESM from before `matchType` ignores it and counts the expression as a literal prefix -
+    /// a wrong number, usually 0, with nothing to say so. A server that knows the field echoes it
+    /// back, so a [`MatchType::Regex`] count whose answer does not echo it is an error rather than
+    /// believed.
+    pub async fn count_objects_matching(
+        &self,
+        bucket_ern: &str,
+        prefix: &str,
+        match_type: Option<MatchType>,
+        include_directories: bool,
+    ) -> Result<CountObjectsResponse> {
+        let mut body = json!({ "ern": bucket_ern, "prefix": prefix, "includeDirectories": include_directories });
+        if let Some(match_type) = match_type {
+            body["matchType"] = json!(match_type);
+        }
+        let counted: CountObjectsResponse = self.client.call("count-objects", &body).await?;
+        if match_type == Some(MatchType::Regex) && counted.match_type.as_deref() != Some("regex") {
+            return Err(Error::service(
+                "esm",
+                "count-objects",
+                200,
+                "this ESM does not support a regex match type for count-objects (it would count the \
+                 expression as a literal prefix); it needs updating",
+            ));
+        }
+        Ok(counted)
     }
 
     pub async fn get_object_size(&self, bucket_ern: &str, key: &str) -> Result<GetObjectSizeResponse> {
