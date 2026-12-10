@@ -8,7 +8,6 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::{Error, Result};
 
-
 /// A status and body, read in full.
 #[derive(Debug, Clone)]
 pub(crate) struct Response {

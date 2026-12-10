@@ -264,7 +264,7 @@ Also available: bucket tags, priority, stop/start, encryption, rename/purge,
 (`BucketEvent::parse` for delivered events), `upload_directory`/`download_bucket`, and the raw
 multipart calls (`create_upload`, `upload_part`, `complete_upload`, `abort_upload`, ...). Failed
 parts are retried on 5xx/connection errors; a part that fails for good aborts the upload. Byte
-transfers use a 120 s timeout (`with_transfer_timeout`), JSON calls 10 s.
+transfers use a 120 s timeout (`with_transfer_timeout`), JSON calls 30 s (`request_timeout` on the login).
 
 ### EKV key-value tables
 

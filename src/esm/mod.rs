@@ -171,8 +171,14 @@ impl Esm {
     /// the same whatever its size. An object still being uploaded (409) counts as not there: it
     /// has no bytes to read yet.
     pub async fn exists_object(&self, bucket: &str, key: &str) -> Result<bool> {
-        self.get_bucket(bucket).await?;
-        match self.get_object_size(bucket, key).await {
+        // The object is looked up by the bucket's ERN, literally: a bucket named rather than given
+        // by ERN would otherwise never be found to hold anything.
+        let found = self.get_bucket(bucket).await?;
+        let bucket_ern = found
+            .ern
+            .filter(|ern| !ern.is_empty())
+            .unwrap_or_else(|| bucket.to_owned());
+        match self.get_object_size(&bucket_ern, key).await {
             Ok(_) => Ok(true),
             Err(Error::Service { status: 404 | 409, .. }) => Ok(false),
             Err(e) => Err(e),
@@ -224,7 +230,10 @@ impl Esm {
     /// bucket of the new name already exists.
     pub async fn copy_bucket(&self, bucket: &str, new_name: &str, notify: bool) -> Result<CopyBucketResponse> {
         self.client
-            .call("copy-bucket", &json!({ "ern": bucket, "newName": new_name, "notify": notify }))
+            .call(
+                "copy-bucket",
+                &json!({ "ern": bucket, "newName": new_name, "notify": notify }),
+            )
             .await
     }
 
@@ -648,7 +657,8 @@ impl Esm {
         prefix: &str,
         include_directories: bool,
     ) -> Result<CountObjectsResponse> {
-        self.count_objects_matching(bucket_ern, prefix, None, include_directories).await
+        self.count_objects_matching(bucket_ern, prefix, None, include_directories)
+            .await
     }
 
     /// [`count_objects`](Self::count_objects) with `prefix` matched the way `match_type` says -

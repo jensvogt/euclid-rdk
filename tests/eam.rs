@@ -7,8 +7,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use euclid_rdk::eam::{
-    CopyUserRequest, GrantRoleRequest, ListAccountsRequest, ListNamespacesRequest, ListRolesRequest, ListUserGroupsRequest,
-    ListUsersRequest, MatchType, OidcAuthorizeRequest, RegisterRequest, SamlAcsRequest, SamlAuthorizeRequest,
+    CopyUserRequest, GrantRoleRequest, ListAccountsRequest, ListNamespacesRequest, ListRolesRequest,
+    ListUserGroupsRequest, ListUsersRequest, MatchType, OidcAuthorizeRequest, RegisterRequest, SamlAcsRequest,
+    SamlAuthorizeRequest,
 };
 use euclid_rdk::{Eam, Error};
 use serde_json::{json, Value};

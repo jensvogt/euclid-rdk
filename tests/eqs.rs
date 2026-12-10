@@ -348,17 +348,33 @@ async fn long_poll_repeats_until_messages_arrive() {
 }
 
 #[tokio::test]
-async fn long_poll_outlives_the_default_request_timeout() {
+async fn long_poll_outlives_the_request_timeout() {
     let server = MockServer::start().await;
-    let eqs = eqs(&server, true).await;
-    // The server holds the request past the client-wide 10 s default; the long poll's own
+    Mock::given(method("POST"))
+        .and(header("x-euclid-action", "login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "token": jwt(),
+            "metadata": { "region": "eu-central-1", "accountId": "000000000000", "user": "jvo" }
+        })))
+        .mount(&server)
+        .await;
+    let eqs = Eam::for_server(server.uri())
+        .credentials("jvo", "pw")
+        .no_cache()
+        .no_ca_cert()
+        .request_timeout(Duration::from_secs(1))
+        .login()
+        .await
+        .unwrap()
+        .eqs();
+    // The server holds the request past the session's 1 s request timeout; the long poll's own
     // timeout (wait 2 s + 10 s margin) must cover it.
     Mock::given(method("POST"))
         .and(header("x-euclid-action", "receive-messages"))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(json!({ "messages": [message("m-1")] }))
-                .set_delay(Duration::from_millis(10_500)),
+                .set_delay(Duration::from_millis(2_500)),
         )
         .mount(&server)
         .await;
@@ -366,7 +382,7 @@ async fn long_poll_outlives_the_default_request_timeout() {
     let started = Instant::now();
     let response = eqs.receive_messages(QUEUE, 1, 2).await.unwrap();
     assert_eq!(response.messages.len(), 1);
-    assert!(started.elapsed() >= Duration::from_secs(10));
+    assert!(started.elapsed() >= Duration::from_secs(2));
 }
 
 #[tokio::test]

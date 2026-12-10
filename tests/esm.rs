@@ -1066,19 +1066,19 @@ async fn exists_object_tells_a_missing_object_from_a_missing_bucket() {
         .mount(&server)
         .await;
     Mock::given(header("x-euclid-action", "get-object-size"))
-        .and(body_json(json!({ "bucketErn": "b", "key": "a.xml" })))
+        .and(body_json(json!({ "bucketErn": BUCKET, "key": "a.xml" })))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(json!({ "bucketErn": BUCKET, "key": "a.xml", "size": 3 })),
         )
         .mount(&server)
         .await;
     Mock::given(header("x-euclid-action", "get-object-size"))
-        .and(body_json(json!({ "bucketErn": "b", "key": "gone.xml" })))
+        .and(body_json(json!({ "bucketErn": BUCKET, "key": "gone.xml" })))
         .respond_with(ResponseTemplate::new(404).set_body_string("object not found"))
         .mount(&server)
         .await;
     Mock::given(header("x-euclid-action", "get-object-size"))
-        .and(body_json(json!({ "bucketErn": "b", "key": "uploading.xml" })))
+        .and(body_json(json!({ "bucketErn": BUCKET, "key": "uploading.xml" })))
         .respond_with(ResponseTemplate::new(409).set_body_string("upload not completed"))
         .mount(&server)
         .await;
