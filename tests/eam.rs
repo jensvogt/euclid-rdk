@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use euclid_rdk::eam::{
-    GrantRoleRequest, ListAccountsRequest, ListNamespacesRequest, ListRolesRequest, ListUserGroupsRequest,
+    CopyUserRequest, GrantRoleRequest, ListAccountsRequest, ListNamespacesRequest, ListRolesRequest, ListUserGroupsRequest,
     ListUsersRequest, MatchType, OidcAuthorizeRequest, RegisterRequest, SamlAcsRequest, SamlAuthorizeRequest,
 };
 use euclid_rdk::{Eam, Error};
@@ -1194,6 +1194,142 @@ async fn register_returns_the_user_as_stored() {
         "the ERN is built server-side and only known from here"
     );
     assert_eq!(response.metadata.unwrap().user.as_deref(), Some("jens"));
+}
+
+#[tokio::test]
+async fn copy_user_sends_the_new_identity_and_returns_what_came_along() {
+    let server = MockServer::start().await;
+    mount_login(&server, &jwt(3600), 1).await;
+    Mock::given(method("POST"))
+        .and(header("x-euclid-action", "copy-user"))
+        .and(body_json(json!({
+            "userId": "jens", "newUserId": "jens2", "password": "s3cret", "email": "jens2@example.com"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "user": { "userId": "jens2", "ern": "ern:eam::863459426936:user/jens2", "email": "jens2@example.com" },
+            "copiedFrom": "jens",
+            "grants": 3,
+            "groups": 2,
+            "metadata": { "region": "eu-central-1", "accountId": "863459426936", "user": "jens" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(header("x-euclid-action", "copy-user"))
+        .and(body_partial_json(json!({ "newUserId": "taken" })))
+        .respond_with(ResponseTemplate::new(409).set_body_string("User already exists: taken"))
+        .mount(&server)
+        .await;
+    let session = login_without_cache(&server).await;
+
+    let copy = session
+        .copy_user(&CopyUserRequest {
+            user_id: "jens".into(),
+            new_user_id: "jens2".into(),
+            password: "s3cret".into(),
+            email: "jens2@example.com".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(copy.user.user_id.as_deref(), Some("jens2"));
+    assert_eq!(copy.user.ern.as_deref(), Some("ern:eam::863459426936:user/jens2"));
+    assert_eq!(copy.copied_from.as_deref(), Some("jens"));
+    assert_eq!((copy.grants, copy.groups), (3, 2));
+
+    let err = session
+        .copy_user(&CopyUserRequest {
+            user_id: "jens".into(),
+            new_user_id: "taken".into(),
+            password: "s3cret".into(),
+            email: "taken@example.com".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Service { action, status: 409, .. } if action == "copy-user"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn copy_user_group_names_the_original_either_way_and_returns_the_copy() {
+    let server = MockServer::start().await;
+    mount_login(&server, &jwt(3600), 1).await;
+    for name in ["editors", "ern:eam::863459426936:user-group/editors"] {
+        Mock::given(method("POST"))
+            .and(header("x-euclid-action", "copy-user-group"))
+            .and(body_json(json!({ "name": name, "newName": "editors-2027" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "userGroup": {
+                    "name": "editors-2027",
+                    "ern": "ern:eam::863459426936:user-group/editors-2027",
+                    "description": "Edit everything",
+                    "userIds": ["alice", "bob"]
+                },
+                "copiedFrom": "editors",
+                "members": 2,
+                "grants": 3
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let session = login_without_cache(&server).await;
+
+    for name in ["editors", "ern:eam::863459426936:user-group/editors"] {
+        let copy = session.copy_user_group(name, "editors-2027").await.unwrap();
+        assert_eq!(copy.user_group.name.as_deref(), Some("editors-2027"));
+        assert_eq!(copy.user_group.user_ids, ["alice", "bob"]);
+        assert_eq!(copy.user_group.description.as_deref(), Some("Edit everything"));
+        assert_eq!(copy.copied_from.as_deref(), Some("editors"));
+        assert_eq!((copy.members, copy.grants), (2, 3));
+        assert_eq!(copy.metadata, None);
+    }
+}
+
+#[tokio::test]
+async fn listings_accept_a_regex_as_euclid_cli_sends_it() {
+    // `euclid-cli eam list-users|list-user-groups|list-roles --regex P` sends P as the prefix with
+    // matchType "regex"; the same request is one MatchType away here.
+    let server = MockServer::start().await;
+    mount_login(&server, &jwt(3600), 1).await;
+    for action in ["list-users", "list-user-groups", "list-roles"] {
+        Mock::given(method("POST"))
+            .and(header("x-euclid-action", action))
+            .and(body_partial_json(json!({ "prefix": "er$", "matchType": "regex" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "total": 0 })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let session = login_without_cache(&server).await;
+
+    session
+        .list_users(&ListUsersRequest {
+            prefix: "er$".into(),
+            match_type: Some(MatchType::Regex),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    session
+        .list_user_groups(&ListUserGroupsRequest {
+            prefix: "er$".into(),
+            match_type: Some(MatchType::Regex),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let roles = session
+        .list_roles(&ListRolesRequest {
+            prefix: "er$".into(),
+            match_type: Some(MatchType::Regex),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(roles.roles.is_empty());
 }
 
 #[tokio::test]
