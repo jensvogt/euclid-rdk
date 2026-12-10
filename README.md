@@ -120,6 +120,18 @@ let check = session.check_permission(&CheckPermissionRequest {
 }).await?;
 ```
 
+A user or group can be copied under a new name - grants and group memberships (or members) come
+along, access keys, federated identity and sessions do not:
+
+```rust
+let copy = session.copy_user(&CopyUserRequest {
+    user_id: "jens".into(), new_user_id: "jens2".into(),
+    password: "s3cret".into(), email: "jens2@example.com".into(),   // the email must be unused
+}).await?;
+println!("{} grants, {} groups", copy.grants, copy.groups);
+let group = session.copy_user_group("editors", "editors-2027").await?;   // name or ERN
+```
+
 Also available: `register` (returns the stored user, ERN included), `delete_user`, `reset_password`,
 `change_namespace`, `switch_account`, `refresh_session`, `logout`,
 access keys (`create_access_key`, `list_access_keys`, `delete_access_key`), user groups, accounts,
