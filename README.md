@@ -61,6 +61,7 @@ Euclid::for_server(url)
     .password("secret")
     .namespace("prod")                  // activate a namespace after login
     .ca_cert_path("/path/to/ca.crt")    // extra CA cert, alongside the system roots
+    .request_timeout(Duration::from_secs(60)) // per request; default 30 s, like euclid-cli --timeout
     .credentials_file("/tmp/creds")     // cache elsewhere ...
     .no_cache()                         // ... or not at all
     .login()
@@ -70,6 +71,9 @@ Euclid::for_server(url)
 If `/usr/local/euclid/etc/euclid_cert.crt` (euclid-cli's default) or `/etc/euclid/euclid_cert.crt`
 exists, it is trusted automatically;
 `no_ca_cert()` opts out.
+
+Above 60 seconds, the gateway's own limit (`euclid.gateway.http.backend-timeout-seconds`) has to be
+raised as well, or a slow request gets the gateway's 504 instead of the client's timeout.
 
 An installation that federates its logins to an OpenID Connect or SAML 2.0 identity provider is
 signed into through a browser, as `euclid-cli eam login --oidc` / `--saml` do. A listener is bound on a

@@ -35,6 +35,14 @@ fn default_ca_cert() -> Option<PathBuf> {
 /// enough that a login nobody is attending to does not hold a port open indefinitely.
 pub const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// How long a request may take - connect, send and answer together - unless told otherwise: the
+/// same 30 seconds as euclid-cli's `--timeout` default.
+///
+/// Beyond the client there is the gateway's own limit on how long it waits for a module,
+/// `euclid.gateway.http.backend-timeout-seconds` (60 by default): a longer timeout here gets the
+/// gateway's 504 instead of the client's timeout, unless that is raised as well.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 type BrowserHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Fluent builder for authenticating against an Euclid server.
@@ -80,6 +88,7 @@ pub struct Eam {
     cache: CachePolicy,
     browser: Option<BrowserHook>,
     callback_timeout: Duration,
+    request_timeout: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +113,7 @@ impl std::fmt::Debug for Eam {
             .field("cache", &self.cache)
             .field("browser", &self.browser.as_ref().map(|_| "<custom>"))
             .field("callback_timeout", &self.callback_timeout)
+            .field("request_timeout", &self.request_timeout)
             .finish()
     }
 }
@@ -124,6 +134,7 @@ impl Eam {
             cache: CachePolicy::Default,
             browser: None,
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
     }
 
@@ -223,6 +234,15 @@ impl Eam {
     /// [`DEFAULT_CALLBACK_TIMEOUT`] (three minutes) unless set.
     pub fn callback_timeout(mut self, timeout: Duration) -> Self {
         self.callback_timeout = timeout;
+        self
+    }
+
+    /// Sets how long every request of the resulting session may take - connect, send and answer
+    /// together - before it fails with [`Error::Http`]; the counterpart of euclid-cli's
+    /// `--timeout`. [`DEFAULT_REQUEST_TIMEOUT`] (30 seconds) unless set. Long polls and transfers
+    /// keep their own, longer limits.
+    pub fn request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
         self
     }
 
@@ -484,7 +504,7 @@ impl Eam {
     // -----------------------------------------------------------------------------------------
 
     fn http(&self) -> Result<HttpClient> {
-        HttpClient::new(self.ca_cert_path.as_deref())
+        HttpClient::new(self.ca_cert_path.as_deref(), self.request_timeout)
     }
 
     /// POSTs `body` to the login path as `eam`/`action`. Unauthenticated: every action sent here

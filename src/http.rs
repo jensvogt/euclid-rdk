@@ -8,7 +8,6 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::{Error, Result};
 
-pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A status and body, read in full.
 #[derive(Debug, Clone)]
@@ -34,12 +33,17 @@ pub(crate) struct HttpClient {
     /// The extra CA certificate this client trusts, kept so that other connections made on the
     /// same session (the EES WebSocket stream) can trust the same one.
     ca_cert_path: Option<PathBuf>,
+    /// How long a request may take - connect, send and answer together - unless the call passes
+    /// its own, e.g. a long poll or a transfer.
+    request_timeout: Duration,
 }
 
 impl HttpClient {
     /// Builds a client trusting the system roots and, if given, one extra PEM CA certificate -
     /// alongside the system trust store, not instead of it, mirroring euclid-cli's `--ca-cert`.
-    pub fn new(ca_cert_path: Option<&Path>) -> Result<Self> {
+    /// `request_timeout` is what every request is given unless it says otherwise, mirroring
+    /// euclid-cli's `--timeout`.
+    pub fn new(ca_cert_path: Option<&Path>, request_timeout: Duration) -> Result<Self> {
         let mut builder = reqwest::Client::builder();
         if let Some(path) = ca_cert_path {
             let pem = std::fs::read(path)?;
@@ -50,6 +54,7 @@ impl HttpClient {
         Ok(Self {
             client: builder.build()?,
             ca_cert_path: ca_cert_path.map(Path::to_path_buf),
+            request_timeout,
         })
     }
 
@@ -60,7 +65,7 @@ impl HttpClient {
     }
 
     /// POSTs `body` to `url` as `target`/`action`, with `headers` added on top. `timeout`
-    /// defaults to [`DEFAULT_REQUEST_TIMEOUT`]; a long poll passes its own.
+    /// defaults to the client's request timeout; a long poll passes its own.
     pub async fn post(
         &self,
         url: &str,
@@ -83,7 +88,7 @@ impl HttpClient {
             .client
             .post(url)
             .headers(map)
-            .timeout(timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT))
+            .timeout(timeout.unwrap_or(self.request_timeout))
             .body(body)
             .send()
             .await?;
