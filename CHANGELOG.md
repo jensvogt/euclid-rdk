@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.1.6](https://github.com/jensvogt/euclid-rdk/compare/euclid-rdk-v0.1.5...euclid-rdk-v0.1.6) (2026-12-10)
+
+
+### Features
+
+* configurable request timeout, 30 s by default like euclid-cli --timeout ([24170ad](https://github.com/jensvogt/euclid-rdk/commit/24170ad1905dfd2ccbb70f6cb324d9b8d9e1f9b0))
+* **eag:** copy-route and rename-route; list-routes filters by route ID ([d8872eb](https://github.com/jensvogt/euclid-rdk/commit/d8872ebb22a03af42b09b1e4fc1572528225698c))
+* **eam:** copy-user and copy-user-group ([0f94f37](https://github.com/jensvogt/euclid-rdk/commit/0f94f37de79c777545c244678881e09b61267c2f))
+* **eds:** update-zone and update-record ([4523070](https://github.com/jensvogt/euclid-rdk/commit/4523070af8447c0c36092b3c4928983a844570fb))
+* **ens:** get_topic_count ([2e26215](https://github.com/jensvogt/euclid-rdk/commit/2e262156e51cc546d3e9938230838b74af18cc49))
+* **eqs:** get_queue_count and body filter for list_messages ([a5a0e13](https://github.com/jensvogt/euclid-rdk/commit/a5a0e13452d4e98f121d3c235747d8ca4c5ae7de))
+* **esm:** sync with euclid-cli bucket copy, counts and exists-object ([03fa241](https://github.com/jensvogt/euclid-rdk/commit/03fa2415250957e1f16f061c211abbddbaa1a4ea))
+* sync with euclid-cli (EAM, EAG, EDS, ESM, EQS, ENS, request timeout) ([17eb294](https://github.com/jensvogt/euclid-rdk/commit/17eb29423ec9e3bd15ba4af55d90d67d054d7c1e))
+
+
+### Bug Fixes
+
+* review fixes for the CLI sync ([f1ab322](https://github.com/jensvogt/euclid-rdk/commit/f1ab322339469df7bab4ee789cc139ea566075a3))
+
 ## [0.1.5](https://github.com/jensvogt/euclid-rdk/compare/euclid-rdk-v0.1.4...euclid-rdk-v0.1.5) (2026-11-22)
 
 
