@@ -151,15 +151,116 @@ pub struct GetBucketSizeResponse {
     pub size: u64,
 }
 
+/// How many buckets match a filter - the answer to
+/// [`Esm::get_bucket_count`](super::Esm::get_bucket_count).
+///
+/// The filter is echoed back because a bare number does not say what it counted: `prefix` and
+/// `match_type` are both `None` when every bucket was counted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GetBucketCountResponse {
+    /// The text bucket names were matched against; `None` when none was given.
+    pub prefix: Option<String>,
+    /// How `prefix` was matched - [`MatchType::Prefix`] when the request left it unset; `None`
+    /// when no prefix was given.
+    pub match_type: Option<MatchType>,
+    /// Whether euclid's own buckets were asked for; honoured for administrators only.
+    pub include_internal: bool,
+    /// The number of matching buckets.
+    pub count: u64,
+}
+
+/// Answer to `rename-bucket`. The ERN changes with the name, so `ern` is the one later calls have
+/// to use - nothing answers to the old one afterwards.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RenameBucketResponse {
     pub name: Option<String>,
     pub ern: Option<String>,
+    /// Objects repointed at the new ERN.
     #[serde(deserialize_with = "lenient_u64")]
     pub objects: u64,
+    /// Subscriptions repointed at the new ERN.
     #[serde(deserialize_with = "lenient_u64")]
     pub subscriptions: u64,
+    /// Applications whose artifact bucket or resource list named the bucket, repointed; 0 from a
+    /// server that does not report it.
+    #[serde(deserialize_with = "lenient_u64")]
+    pub applications: u64,
+    /// Grants whose resources named the bucket or objects in it, repointed; 0 from a server that
+    /// does not report it.
+    #[serde(deserialize_with = "lenient_u64")]
+    pub grants: u64,
+    /// API gateway upload routes that wrote into the bucket, repointed; 0 from a server that does
+    /// not report it.
+    #[serde(deserialize_with = "lenient_u64")]
+    pub routes: u64,
+}
+
+/// Answer to `copy-bucket`: the new bucket, which exists as soon as this is returned, and the job
+/// copying the objects into it in the background.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CopyBucketResponse {
+    /// The new bucket's name.
+    pub name: Option<String>,
+    /// The new bucket's ERN.
+    pub ern: Option<String>,
+    /// The copy job, to ask after with [`Esm::get_copy_job`](super::Esm::get_copy_job).
+    pub job_id: Option<String>,
+    /// Objects the source bucket held when the copy was accepted - the figure the job's
+    /// [`copied_objects`](CopyJobResponse::copied_objects) works towards.
+    #[serde(deserialize_with = "lenient_u64")]
+    pub source_objects: u64,
+    /// Bytes the source bucket held when the copy was accepted.
+    #[serde(deserialize_with = "lenient_u64")]
+    pub source_size: u64,
+}
+
+/// Answer to `get-copy-job`: how a bucket copy is getting on, or how it went. A finished copy can
+/// be asked after for a week.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CopyJobResponse {
+    pub job_id: Option<String>,
+    /// The bucket being copied.
+    pub source_ern: Option<String>,
+    /// The bucket being copied into.
+    pub target_ern: Option<String>,
+    /// `"RUNNING"` (still copying, or waiting to be resumed by another ESM instance),
+    /// `"FINISHED"` or `"FAILED"` (with the reason in `error`).
+    pub state: Option<String>,
+    /// Objects copied so far, directory markers included.
+    #[serde(deserialize_with = "lenient_u64")]
+    pub copied_objects: u64,
+    /// Bytes copied so far.
+    #[serde(deserialize_with = "lenient_u64")]
+    pub copied_size: u64,
+    /// How many of the copied objects share their file with the source through a hard link
+    /// rather than having their own copy of the bytes.
+    #[serde(deserialize_with = "lenient_u64")]
+    pub linked_objects: u64,
+    /// Objects not copied: archived by the source's lifecycle rules, or whose file was missing.
+    #[serde(deserialize_with = "lenient_u64")]
+    pub skipped_objects: u64,
+    /// The last key finished; a copy resumed after an ESM restart carries on after it.
+    pub last_key: Option<String>,
+    #[serde(deserialize_with = "lenient_string")]
+    pub started: Option<String>,
+    /// When the job last made progress.
+    #[serde(deserialize_with = "lenient_string")]
+    pub modified: Option<String>,
+    /// When the copy ended; `None` while it is running.
+    #[serde(deserialize_with = "lenient_string")]
+    pub finished: Option<String>,
+    /// Why the copy stopped, when it failed; `None` otherwise.
+    pub error: Option<String>,
+}
+
+impl CopyJobResponse {
+    /// Whether the copy is still going: neither finished nor failed.
+    pub fn is_running(&self) -> bool {
+        self.state.as_deref() == Some("RUNNING")
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -543,6 +644,8 @@ pub struct GetObjectSizeResponse {
     pub size: u64,
 }
 
+/// Answer to `count-objects`: how many objects a bucket holds under a prefix or expression, with
+/// what was asked echoed back because a bare number does not say what it counted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CountObjectsResponse {
@@ -551,6 +654,13 @@ pub struct CountObjectsResponse {
     pub include_directories: bool,
     #[serde(deserialize_with = "lenient_u64")]
     pub count: u64,
+    /// How `prefix` was matched, as the request said it (`"regex"` for an expression); empty or
+    /// `None` for a plain prefix, and `None` from a server that matches nothing but a prefix.
+    pub match_type: Option<String>,
+    /// Where the figure came from: `"counter"`, the bucket's running totals, for the whole
+    /// bucket; `"count"`, the objects counted, for a prefix or an expression. `None` from a server
+    /// that does not say.
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]

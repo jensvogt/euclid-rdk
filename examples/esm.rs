@@ -18,7 +18,8 @@ async fn main() -> euclid_rdk::Result<()> {
             ..Default::default()
         })
         .await?;
-    println!("buckets ({} total):", buckets.total);
+    let count = esm.get_bucket_count("", None, false).await?;
+    println!("buckets ({} total, get-bucket-count {}):", buckets.total, count.count);
     for bucket in &buckets.buckets {
         println!(
             "  {:<30} objects={:<10} size={}",

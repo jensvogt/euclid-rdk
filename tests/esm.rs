@@ -1002,3 +1002,206 @@ async fn verify_objects_pages_and_reports_problems() {
     let end = esm.verify_objects(BUCKET, "b", None).await.unwrap();
     assert_eq!(end.next_key.as_deref(), Some(""));
 }
+
+#[tokio::test]
+async fn get_bucket_count_asks_list_buckets_for_one_page_and_echoes_the_filter() {
+    let server = MockServer::start().await;
+    let esm = esm(&server).await;
+    Mock::given(header("x-euclid-action", "list-buckets"))
+        .and(body_json(json!({
+            "prefix": "^ph", "matchType": "regex", "pageSize": 1, "pageIndex": 0,
+            "sortColumn": "name", "sortDirection": "asc", "includeInternal": true
+        })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "buckets": [{ "name": "photos" }], "total": 12 })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(header("x-euclid-action", "list-buckets"))
+        .and(body_json(json!({
+            "prefix": "", "pageSize": 1, "pageIndex": 0, "sortColumn": "name", "sortDirection": "asc"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "buckets": [], "total": 4 })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(header("x-euclid-action", "list-buckets"))
+        .and(body_json(json!({
+            "prefix": "ph", "pageSize": 1, "pageIndex": 0, "sortColumn": "name", "sortDirection": "asc"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "buckets": [] })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let counted = esm.get_bucket_count("^ph", Some(MatchType::Regex), true).await.unwrap();
+    assert_eq!(counted.count, 12);
+    assert_eq!(counted.prefix.as_deref(), Some("^ph"));
+    assert_eq!(counted.match_type, Some(MatchType::Regex));
+    assert!(counted.include_internal);
+
+    let all = esm.get_bucket_count("", None, false).await.unwrap();
+    assert_eq!(all.count, 4);
+    assert_eq!((all.prefix, all.match_type), (None, None));
+
+    // An answer without a total is not read as zero.
+    let err = esm.get_bucket_count("ph", None, false).await.unwrap_err();
+    assert!(err.to_string().contains("carries no total"), "{err}");
+}
+
+#[tokio::test]
+async fn exists_object_tells_a_missing_object_from_a_missing_bucket() {
+    let server = MockServer::start().await;
+    let esm = esm(&server).await;
+    Mock::given(header("x-euclid-action", "get-bucket"))
+        .and(body_json(json!({ "ern": null, "name": "b" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "bucket": { "name": "b", "ern": BUCKET } })))
+        .mount(&server)
+        .await;
+    Mock::given(header("x-euclid-action", "get-bucket"))
+        .and(body_json(json!({ "ern": null, "name": "typo" })))
+        .respond_with(ResponseTemplate::new(404).set_body_string("bucket not found"))
+        .mount(&server)
+        .await;
+    Mock::given(header("x-euclid-action", "get-object-size"))
+        .and(body_json(json!({ "bucketErn": "b", "key": "a.xml" })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "bucketErn": BUCKET, "key": "a.xml", "size": 3 })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(header("x-euclid-action", "get-object-size"))
+        .and(body_json(json!({ "bucketErn": "b", "key": "gone.xml" })))
+        .respond_with(ResponseTemplate::new(404).set_body_string("object not found"))
+        .mount(&server)
+        .await;
+    Mock::given(header("x-euclid-action", "get-object-size"))
+        .and(body_json(json!({ "bucketErn": "b", "key": "uploading.xml" })))
+        .respond_with(ResponseTemplate::new(409).set_body_string("upload not completed"))
+        .mount(&server)
+        .await;
+
+    assert!(esm.exists_object("b", "a.xml").await.unwrap());
+    assert!(!esm.exists_object("b", "gone.xml").await.unwrap());
+    assert!(!esm.exists_object("b", "uploading.xml").await.unwrap());
+    // A mistyped bucket is not "no such object".
+    let err = esm.exists_object("typo", "a.xml").await.unwrap_err();
+    assert!(matches!(err, Error::Service { status: 404, .. }), "{err}");
+}
+
+#[tokio::test]
+async fn copy_bucket_starts_a_job_that_can_be_asked_after() {
+    let server = MockServer::start().await;
+    let esm = esm(&server).await;
+    let copy_ern = "ern:esm:eu-central-1:000000000000:development:bucket:b-copy";
+    Mock::given(header("x-euclid-action", "copy-bucket"))
+        .and(body_json(json!({ "ern": "b", "newName": "b-copy", "notify": false })))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({
+            "name": "b-copy", "ern": copy_ern, "jobId": "j1", "sourceObjects": 3, "sourceSize": 300
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(header("x-euclid-action", "get-copy-job"))
+        .and(body_json(json!({ "jobId": "j1" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jobId": "j1", "sourceErn": BUCKET, "targetErn": copy_ern, "state": "FINISHED",
+            "copiedObjects": 3, "copiedSize": 300, "linkedObjects": 2, "skippedObjects": 0,
+            "lastKey": "c", "started": "2026-12-01T10:00:00Z", "modified": "2026-12-01T10:00:02Z",
+            "finished": "2026-12-01T10:00:02Z"
+        })))
+        .mount(&server)
+        .await;
+
+    let copy = esm.copy_bucket("b", "b-copy", false).await.unwrap();
+    assert_eq!(copy.ern.as_deref(), Some(copy_ern));
+    assert_eq!(copy.job_id.as_deref(), Some("j1"));
+    assert_eq!((copy.source_objects, copy.source_size), (3, 300));
+
+    let job = esm.get_copy_job("j1").await.unwrap();
+    assert!(!job.is_running());
+    assert_eq!(job.state.as_deref(), Some("FINISHED"));
+    assert_eq!((job.copied_objects, job.copied_size, job.linked_objects), (3, 300, 2));
+    assert_eq!(job.finished.as_deref(), Some("2026-12-01T10:00:02Z"));
+    assert_eq!(job.error, None);
+
+    let waited = esm
+        .wait_for_copy_job("j1", std::time::Duration::from_millis(1))
+        .await
+        .unwrap();
+    assert_eq!(waited, job);
+}
+
+#[tokio::test]
+async fn rename_bucket_reads_what_was_repointed_outside_esm() {
+    let server = MockServer::start().await;
+    let esm = esm(&server).await;
+    Mock::given(header("x-euclid-action", "rename-bucket"))
+        .and(body_json(json!({ "ern": BUCKET, "newName": "c" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "c", "ern": "ern:esm:eu-central-1:000000000000:development:bucket:c",
+            "objects": 7, "subscriptions": 1, "applications": 2, "grants": 3, "routes": 1
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let renamed = esm.rename_bucket(BUCKET, "c").await.unwrap();
+    assert_eq!((renamed.objects, renamed.subscriptions), (7, 1));
+    assert_eq!((renamed.applications, renamed.grants, renamed.routes), (2, 3, 1));
+}
+
+#[tokio::test]
+async fn count_objects_sends_a_match_type_only_when_asked_and_refuses_an_ignored_regex() {
+    let server = MockServer::start().await;
+    let esm = esm(&server).await;
+    Mock::given(header("x-euclid-action", "count-objects"))
+        .and(body_json(json!({ "ern": BUCKET, "prefix": "in/", "includeDirectories": false })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ern": BUCKET, "prefix": "in/", "includeDirectories": false, "count": 5,
+            "matchType": "", "source": "count"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(header("x-euclid-action", "count-objects"))
+        .and(body_json(json!({
+            "ern": BUCKET, "prefix": "\\.xml$", "includeDirectories": true, "matchType": "regex"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ern": BUCKET, "prefix": "\\.xml$", "includeDirectories": true, "count": 2,
+            "matchType": "regex", "source": "count"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(header("x-euclid-action", "count-objects"))
+        .and(body_json(json!({
+            "ern": BUCKET, "prefix": "^old", "includeDirectories": false, "matchType": "regex"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ern": BUCKET, "prefix": "^old", "includeDirectories": false, "count": 0
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let counted = esm.count_objects(BUCKET, "in/", false).await.unwrap();
+    assert_eq!(counted.count, 5);
+    assert_eq!(counted.source.as_deref(), Some("count"));
+
+    let counted = esm
+        .count_objects_matching(BUCKET, "\\.xml$", Some(MatchType::Regex), true)
+        .await
+        .unwrap();
+    assert_eq!(counted.count, 2);
+    assert_eq!(counted.match_type.as_deref(), Some("regex"));
+
+    // A server from before matchType counts the expression as a literal prefix: not believed.
+    let err = esm
+        .count_objects_matching(BUCKET, "^old", Some(MatchType::Regex), false)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("needs updating"), "{err}");
+}
