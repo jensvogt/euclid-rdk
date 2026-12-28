@@ -1,12 +1,15 @@
 //! ENS against a mock server: authentication, request bodies, response parsing, errors.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use euclid_rdk::ens::{ListMessagesRequest, ListTopicsRequest, PublishMessageRequest, Variant, RETENTION_FOREVER};
+use euclid_rdk::ens::{
+    ListEmailsRequest, ListMessagesRequest, ListTopicsRequest, PublishMessageRequest, SubscribeRequest, Variant,
+    RETENTION_FOREVER, SUBSCRIPTION_INACTIVE,
+};
 use euclid_rdk::{Eam, Ens, Error, MatchType};
 use serde_json::{json, Value};
 use wiremock::matchers::{header, method};
@@ -631,4 +634,71 @@ async fn get_topic_count_with_a_bad_regex_is_a_service_error() {
 
     let err = ens.get_topic_count("(", Some(MatchType::Regex)).await.unwrap_err();
     assert!(matches!(err, Error::Service { status: 400, .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn subscribing_with_a_filter_and_changing_a_subscription() {
+    let server = MockServer::start().await;
+    let ens = ens(&server, true).await;
+    let answer = json!({
+        "ern": "ern:sub", "sourceErn": TOPIC, "type": "EMAIL", "targetErn": "ops@example.com",
+        "status": "INACTIVE", "filter": { "kind": "order|refund" }
+    });
+    let sub = mount(&server, "subscribe", answer.clone()).await;
+    let status = mount(&server, "set-subscription-status", answer.clone()).await;
+    let filter = mount(&server, "set-subscription-filter", answer).await;
+
+    let wanted: BTreeMap<String, String> = [("kind".to_owned(), "order|refund".to_owned())].into();
+    let subscription = ens
+        .subscribe_with(&SubscribeRequest {
+            protocol: "email".into(),
+            filter: wanted.clone(),
+            ..SubscribeRequest::new(TOPIC, "ops@example.com")
+        })
+        .await
+        .unwrap();
+    // The server knows its types in upper case only.
+    assert_eq!(
+        body(&sub),
+        json!({ "sourceErn": TOPIC, "type": "EMAIL", "targetErn": "ops@example.com",
+                "filter": { "kind": "order|refund" } })
+    );
+    assert_eq!(subscription.status.as_deref(), Some(SUBSCRIPTION_INACTIVE));
+    assert_eq!(subscription.filter, wanted);
+
+    ens.set_subscription_status("ern:sub", SUBSCRIPTION_INACTIVE)
+        .await
+        .unwrap();
+    assert_eq!(body(&status), json!({ "ern": "ern:sub", "status": "INACTIVE" }));
+
+    // Removing a filter is sending an empty one, so it is never left out.
+    ens.set_subscription_filter("ern:sub", &BTreeMap::new()).await.unwrap();
+    assert_eq!(body(&filter), json!({ "ern": "ern:sub", "filter": {} }));
+}
+
+#[tokio::test]
+async fn list_emails_sends_only_what_is_set() {
+    let server = MockServer::start().await;
+    let ens = ens(&server, true).await;
+    let seen = mount(
+        &server,
+        "list-emails",
+        json!({ "emails": [{ "emailId": "e-1", "messageId": "m-1", "subscriptionErn": "ern:sub",
+                             "recipient": "ops@example.com", "subject": "orders", "status": "FAILED",
+                             "attempts": 5, "lastError": "refused", "created": "2026-12-20T10:00:00Z" }],
+                "total": 1 }),
+    )
+    .await;
+
+    let listed = ens
+        .list_emails(&ListEmailsRequest {
+            topic_ern: TOPIC.into(),
+            status: Some("FAILED".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(body(&seen), json!({ "topicErn": TOPIC, "status": "FAILED" }));
+    assert_eq!((listed.total, listed.emails[0].attempts), (1, 5));
+    assert_eq!(listed.emails[0].next_attempt_at, None);
 }

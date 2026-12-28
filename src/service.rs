@@ -28,7 +28,7 @@ pub(crate) struct Identity {
 }
 
 impl Identity {
-    fn signing_key(&self) -> Option<(&str, &str)> {
+    pub fn signing_key(&self) -> Option<(&str, &str)> {
         match (self.access_key_id.as_deref(), self.secret_access_key.as_deref()) {
             (Some(id), Some(secret)) if !id.is_empty() && !secret.is_empty() => Some((id, secret)),
             _ => None,

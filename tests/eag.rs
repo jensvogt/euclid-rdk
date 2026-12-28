@@ -8,7 +8,7 @@ use base64::Engine;
 use euclid_rdk::eag::{
     CopyRouteRequest, ListRoutesRequest, Protocol, RouteAuthentication, RouteRequest, RouteType, UploadSpec,
 };
-use euclid_rdk::{Eag, Eam, Error};
+use euclid_rdk::{Eag, Eam, Error, MatchType};
 use serde_json::{json, Value};
 use wiremock::matchers::{header, method};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -489,4 +489,98 @@ async fn rename_route_sends_both_names() {
     );
     // Everything but the name is the route's as it was.
     assert_eq!(route.path.as_deref(), Some("/api/produkte"));
+}
+
+#[tokio::test]
+async fn route_count_echoes_the_filter() {
+    let server = MockServer::start().await;
+    let eag = eag(&server, true).await;
+    let seen = mount(
+        &server,
+        "get-route-count",
+        json!({ "prefix": "-export", "matchType": "endsWith", "count": 3 }),
+    )
+    .await;
+
+    let counted = eag.get_route_count("-export", Some(MatchType::EndsWith)).await.unwrap();
+    assert_eq!(last(&seen).0, json!({ "prefix": "-export", "matchType": "endsWith" }));
+    assert_eq!(counted.count, 3);
+    assert_eq!(counted.prefix.as_deref(), Some("-export"));
+    assert_eq!(counted.match_type, Some(MatchType::EndsWith));
+
+    eag.get_route_count("", None).await.unwrap();
+    assert_eq!(last(&seen).0, json!({ "prefix": "" }));
+}
+
+#[tokio::test]
+async fn allowed_sources_are_listed_added_and_removed() {
+    let server = MockServer::start().await;
+    let eag = eag(&server, true).await;
+    // An answer without count and restricted has them derived from the list.
+    let list = mount(
+        &server,
+        "list-allowed-sources",
+        json!({ "routeId": "r", "allowedSources": ["10.0.0.0/8"] }),
+    )
+    .await;
+    let add = mount(
+        &server,
+        "add-allowed-source",
+        json!({ "routeId": "r", "allowedSources": ["10.0.0.0/8", "192.0.2.7"], "count": 2,
+                "restricted": true, "added": ["192.0.2.7"] }),
+    )
+    .await;
+    let remove = mount(
+        &server,
+        "remove-allowed-source",
+        json!({ "routeId": "r", "allowedSources": [], "count": 0, "restricted": false,
+                "removed": ["10.0.0.0/8"] }),
+    )
+    .await;
+
+    let listed = eag.list_allowed_sources("r").await.unwrap();
+    assert_eq!(last(&list).0, json!({ "routeId": "r" }));
+    assert_eq!((listed.count, listed.restricted), (1, true));
+
+    let added = eag
+        .add_allowed_sources("r", &["10.0.0.0/8", "192.0.2.7"])
+        .await
+        .unwrap();
+    assert_eq!(
+        last(&add).0,
+        json!({ "routeId": "r", "sources": ["10.0.0.0/8", "192.0.2.7"] })
+    );
+    assert_eq!(added.added, ["192.0.2.7"]);
+    assert_eq!(added.count, 2);
+
+    let removed = eag.remove_allowed_sources("r", &["10.0.0.0/8"], true).await.unwrap();
+    assert_eq!(
+        last(&remove).0,
+        json!({ "routeId": "r", "sources": ["10.0.0.0/8"], "open": true })
+    );
+    assert!(!removed.restricted);
+    assert_eq!(removed.removed, ["10.0.0.0/8"]);
+}
+
+#[tokio::test]
+async fn a_route_carries_its_allowed_sources() {
+    let server = MockServer::start().await;
+    let eag = eag(&server, true).await;
+    let mut answer = route_json();
+    answer["allowedSources"] = json!(["10.0.0.0/8"]);
+    let seen = mount(&server, "update-route", answer).await;
+
+    let route = eag
+        .update_route(&RouteRequest {
+            route_id: Some("produkte".into()),
+            allowed_sources: Some(vec![]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // An empty list is sent: it is what opens the route.
+    assert_eq!(last(&seen).0, json!({ "routeId": "produkte", "allowedSources": [] }));
+    assert_eq!(route.allowed_sources, ["10.0.0.0/8"]);
+    assert!(route.is_restricted());
+    assert!(!euclid_rdk::eag::Route::default().is_restricted());
 }

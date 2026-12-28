@@ -179,7 +179,8 @@ pub struct RenameBucketResponse {
     /// Objects repointed at the new ERN.
     #[serde(deserialize_with = "lenient_u64")]
     pub objects: u64,
-    /// Subscriptions repointed at the new ERN.
+    /// Subscriptions repointed at the new ERN: the bucket's own, and those of topics that store
+    /// their messages into it.
     #[serde(deserialize_with = "lenient_u64")]
     pub subscriptions: u64,
     /// Applications whose artifact bucket or resource list named the bucket, repointed; 0 from a
@@ -608,6 +609,9 @@ pub struct DeleteObjectsResponse {
     pub is_async: bool,
     /// The prefix deleted under, for a delete by prefix; `None` for a delete by key.
     pub prefix: Option<String>,
+    /// How `prefix` was matched, as asked: empty when no match type was sent, `None` for a delete
+    /// by key or from a server that does not know match types.
+    pub match_type: Option<String>,
     /// The background job doing the work, for a delete by prefix taken on asynchronously; `None`
     /// otherwise, since a delete by key in the background is not a recorded job.
     #[serde(deserialize_with = "lenient_string")]
@@ -620,6 +624,9 @@ pub struct TouchObjectResponse {
     pub ern: Option<String>,
     pub bucket_name: Option<String>,
     pub prefix: Option<String>,
+    /// How `prefix` was matched, as asked: empty when no match type was sent, `None` from a server
+    /// that does not know match types.
+    pub match_type: Option<String>,
     #[serde(deserialize_with = "lenient_u64")]
     pub objects: u64,
     #[serde(rename = "async")]

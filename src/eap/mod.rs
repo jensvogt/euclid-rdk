@@ -5,13 +5,20 @@
 //! An application is an artifact in an ESM bucket that euclid runs as a pool of processes.
 //! Start, stop and the like only record `desired_state`; euclid-mgr's reconciler launches or tears
 //! down the processes, so [`Application::state`] can lag briefly.
+//!
+//! With the `ws` feature, `Eap::stream_logs` and `Eap::tail_logs` read what an application's
+//! instances write.
 
 mod egress;
+#[cfg(feature = "ws")]
+mod logs;
 pub mod model;
 
 use serde_json::{json, Map, Value};
 
 pub use egress::{parse_retry_after, EgressLimiter, EgressTimeout, Permit};
+#[cfg(feature = "ws")]
+pub use logs::*;
 pub use model::*;
 
 use crate::service::ServiceClient;
@@ -113,14 +120,14 @@ impl Eap {
     pub async fn list_applications_with_prefix(&self, prefix: &str) -> Result<Vec<Application>> {
         self.list_applications_with(&ListApplicationsRequest {
             prefix: prefix.into(),
-            match_type: None,
+            ..Default::default()
         })
         .await
     }
 
     /// The applications whose id matches the request's search text the way it asks - as a
     /// prefix, a suffix, a substring or a regular expression. Only the session's namespace is
-    /// searched. An unknown match type or a regular expression that does not compile is refused
+    /// searched, for one type of application if the request names it. An unknown match type or a regular expression that does not compile is refused
     /// with 400.
     pub async fn list_applications_with(&self, request: &ListApplicationsRequest) -> Result<Vec<Application>> {
         self.client
@@ -182,6 +189,30 @@ impl Eap {
     /// Returns an application to its default log level.
     pub async fn reset_log_level(&self, application_id: &str) -> Result<SetLogLevelResponse> {
         self.set_log_level(application_id, "").await
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Job runs
+    // -----------------------------------------------------------------------------------------
+
+    /// When a job ran, how long it took and how it ended: one row per process, newest first. A
+    /// [`ApplicationType::Process`] keeps no runs.
+    pub async fn list_job_runs(&self, request: &ListJobRunsRequest) -> Result<ListJobRunsResponse> {
+        self.client.call("list-job-runs", request).await
+    }
+
+    /// Removes a job's finished runs from its history; a run still going is kept.
+    pub async fn clear_job_history(&self, application_id: &str) -> Result<ClearJobHistoryResponse> {
+        self.client
+            .call("clear-job-history", &application_body(application_id))
+            .await
+    }
+
+    /// Removes one finished run from a job's history: 404 for an unknown one, 409 for one still
+    /// running.
+    pub async fn delete_job_run(&self, application_id: &str, run_id: &str) -> Result<DeleteJobRunResponse> {
+        let body = json!({ "applicationId": application_id, "runId": run_id });
+        self.client.call("delete-job-run", &body).await
     }
 
     // -----------------------------------------------------------------------------------------

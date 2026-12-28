@@ -158,6 +158,11 @@ impl<'de> Deserialize<'de> for Protocol {
 // Routes
 // ---------------------------------------------------------------------------------------------
 
+/// Reads a list that may arrive as `null`, which is empty.
+fn null_as_empty<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default())
+}
+
 fn default_true() -> bool {
     true
 }
@@ -201,6 +206,11 @@ pub struct Route {
     pub methods: Vec<String>,
     #[serde(default)]
     pub authentication: RouteAuthentication,
+    /// The addresses and CIDR ranges a request may come from, as the server stores them; empty for
+    /// anywhere. Checked before authentication, against the address the connection itself comes
+    /// from - not an `X-Forwarded-For` header, so behind a proxy it is the proxy's.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub allowed_sources: Vec<String>,
     /// Seconds the gateway gives the backend before giving up on a request; 0 for the gateway's
     /// default.
     #[serde(default, deserialize_with = "lenient_u64")]
@@ -224,6 +234,11 @@ impl Route {
     /// Whether the route reaches a euclid module action rather than an application.
     pub fn is_module_route(&self) -> bool {
         self.module_target.as_deref().is_some_and(|t| !t.is_empty())
+    }
+
+    /// Whether the route answers only the sources it lists, rather than anybody.
+    pub fn is_restricted(&self) -> bool {
+        !self.allowed_sources.is_empty()
     }
 
     /// Whether the route terminates requests at the gateway and writes their bodies into a
@@ -295,6 +310,13 @@ pub struct RouteRequest {
     /// is refused with 400.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
+    /// Addresses (`"10.1.2.3"`) and CIDR ranges (`"10.1.0.0/16"`) allowed to use the route. Replaces
+    /// the whole list on update; an empty list opens the route to everybody. An entry that is
+    /// neither, or a range with host bits set (`"10.1.2.3/8"`), is refused with 400. To change part
+    /// of the list, use [`Eag::add_allowed_sources`](super::Eag::add_allowed_sources) and
+    /// [`Eag::remove_allowed_sources`](super::Eag::remove_allowed_sources).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_sources: Option<Vec<String>>,
     /// Upload routes only: ERN - not name - of the ESM bucket to store into (404 if there is
     /// none). Required for, and only accepted on, a [`RouteType::Upload`] route.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -386,6 +408,67 @@ pub struct ListRoutesRequest {
     /// listing did before the field existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub match_type: Option<MatchType>,
+}
+
+/// Answer to `get-route-count`: how many routes of the session's account and namespace match.
+///
+/// The filter is echoed back because a bare number does not say what it counted; both parts are
+/// `None` when every route was counted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GetRouteCountResponse {
+    /// The text route IDs were matched against; `None` when none was given.
+    pub prefix: Option<String>,
+    /// How `prefix` was matched; `None` when no prefix was given.
+    pub match_type: Option<MatchType>,
+    /// The number of matching routes.
+    #[serde(deserialize_with = "lenient_u64")]
+    pub count: u64,
+}
+
+/// Answer to `list-allowed-sources`, `add-allowed-source` and `remove-allowed-source`: the sources
+/// a route answers after the call.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "WireAllowedSources")]
+pub struct AllowedSourcesResponse {
+    pub route_id: Option<String>,
+    /// Every source allowed now, as the server stores them; empty for anywhere.
+    pub allowed_sources: Vec<String>,
+    pub count: u64,
+    /// Whether the route is restricted at all: `false` means it is open to everybody, which an
+    /// empty list alone could be mistaken for the opposite of.
+    pub restricted: bool,
+    /// What an add actually added - sources already listed are left out; empty otherwise.
+    pub added: Vec<String>,
+    /// What a removal removed; empty otherwise.
+    pub removed: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct WireAllowedSources {
+    route_id: Option<String>,
+    #[serde(deserialize_with = "null_as_empty")]
+    allowed_sources: Vec<String>,
+    count: Option<u64>,
+    restricted: Option<bool>,
+    #[serde(deserialize_with = "null_as_empty")]
+    added: Vec<String>,
+    #[serde(deserialize_with = "null_as_empty")]
+    removed: Vec<String>,
+}
+
+impl From<WireAllowedSources> for AllowedSourcesResponse {
+    fn from(wire: WireAllowedSources) -> Self {
+        Self {
+            route_id: wire.route_id,
+            count: wire.count.unwrap_or(wire.allowed_sources.len() as u64),
+            restricted: wire.restricted.unwrap_or(!wire.allowed_sources.is_empty()),
+            allowed_sources: wire.allowed_sources,
+            added: wire.added,
+            removed: wire.removed,
+        }
+    }
 }
 
 /// Body of `create-route`.

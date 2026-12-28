@@ -1208,3 +1208,110 @@ async fn count_objects_sends_a_match_type_only_when_asked_and_refuses_an_ignored
         .unwrap_err();
     assert!(err.to_string().contains("needs updating"), "{err}");
 }
+
+#[tokio::test]
+async fn bulk_actions_match_keys_by_pattern() {
+    let server = MockServer::start().await;
+    let esm = esm(&server).await;
+    for (action, body) in [
+        (
+            "purge-bucket",
+            json!({ "ern": BUCKET, "prefix": ".tmp", "async": false, "matchType": "endsWith" }),
+        ),
+        (
+            "delete-objects",
+            json!({ "ern": BUCKET, "prefix": "^a.*b$", "async": false, "matchType": "regex", "notify": false }),
+        ),
+        (
+            "touch-object",
+            json!({ "ern": BUCKET, "prefix": "in", "async": false, "matchType": "contains" }),
+        ),
+    ] {
+        let match_type = body["matchType"].clone();
+        Mock::given(header("x-euclid-action", action))
+            .and(body_json(body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ern": BUCKET, "count": 2, "objects": 2, "matchType": match_type
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let purged = esm
+        .purge_bucket_matching(BUCKET, ".tmp", Some(MatchType::EndsWith), false)
+        .await
+        .unwrap();
+    assert_eq!(purged.count, 2);
+    let deleted = esm
+        .delete_objects_matching(BUCKET, "^a.*b$", Some(MatchType::Regex), false, false)
+        .await
+        .unwrap();
+    assert_eq!(deleted.match_type.as_deref(), Some("regex"));
+    let touched = esm
+        .touch_object_matching(BUCKET, "in", Some(MatchType::Contains), false)
+        .await
+        .unwrap();
+    assert_eq!(touched.match_type.as_deref(), Some("contains"));
+}
+
+/// A pattern that went missing on the way must not become the whole bucket.
+#[tokio::test]
+async fn a_pattern_without_text_is_refused_before_anything_is_sent() {
+    let server = MockServer::start().await;
+    let esm = esm(&server).await;
+    let before = server.received_requests().await.unwrap().len();
+
+    for match_type in [MatchType::EndsWith, MatchType::Contains, MatchType::Regex] {
+        let some = Some(match_type);
+        let refused = [
+            esm.purge_bucket_matching(BUCKET, "", some, false).await.err(),
+            esm.delete_objects_matching(BUCKET, "", some, false, true).await.err(),
+            esm.touch_object_matching(BUCKET, "", some, false).await.err(),
+        ];
+        for err in refused {
+            assert!(matches!(err, Some(Error::InvalidArgument(_))), "{err:?}");
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let err = esm
+        .download_objects_matching(BUCKET, dir.path(), "", MatchType::Regex, &TransferOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(_)));
+    assert_eq!(server.received_requests().await.unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn downloading_by_pattern_keeps_the_whole_key() {
+    let server = MockServer::start().await;
+    let esm = esm(&server).await;
+    Mock::given(header("x-euclid-action", "list-objects"))
+        .and(body_json(json!({
+            "bucketErn": BUCKET, "prefix": ".csv", "matchType": "endsWith", "pageSize": 1000, "pageIndex": 0,
+            "sortColumn": "key", "sortDirection": "asc", "includeDirectories": false
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "objects": [{ "key": "in/2026/a.csv", "size": 3 }], "total": 1
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(header("x-euclid-action", "get-object"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"1,2".to_vec()))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let written = esm
+        .download_objects_matching(
+            BUCKET,
+            dir.path(),
+            ".csv",
+            MatchType::EndsWith,
+            &TransferOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(written, [dir.path().join("in/2026/a.csv")]);
+    assert_eq!(std::fs::read(&written[0]).unwrap(), b"1,2");
+}

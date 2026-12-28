@@ -1356,3 +1356,27 @@ async fn describe_permissions_keeps_the_modules_a_list_of_names_drops() {
     assert_eq!(response.modules, ["ens", "eqs"]);
     assert_eq!(response.unbindable_modules, ["emd", "emm"]);
 }
+
+#[tokio::test]
+async fn get_namespace_by_name_or_ern() {
+    let server = MockServer::start().await;
+    mount_login(&server, &jwt(3600), 1).await;
+    let session = login_without_cache(&server).await;
+    let ern = "ern:eam:eu-central-1:1:namespace/prod";
+    for body in [json!({ "accountId": "1", "name": "prod" }), json!({ "ern": ern })] {
+        Mock::given(method("POST"))
+            .and(header("x-euclid-action", "get-namespace"))
+            .and(body_json(body))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "namespace": { "accountId": "1", "name": "prod", "ern": ern } })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let by_name = session.get_namespace("1", "prod").await.unwrap();
+    assert_eq!(by_name.ern.as_deref(), Some(ern));
+    assert_eq!(session.get_namespace("1", ern).await.unwrap(), by_name);
+}

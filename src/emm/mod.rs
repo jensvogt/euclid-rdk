@@ -44,6 +44,13 @@ impl Emm {
         self.client.call("list-modules", &json!({})).await
     }
 
+    /// The version of the euclid installation, e.g. `"1.4.2"`.
+    pub async fn get_server_version(&self) -> Result<String> {
+        self.client
+            .call_field("get-server-version", &json!({}), "version")
+            .await
+    }
+
     /// Starts a stopped euclid module. Only core modules can be started here (400 for an
     /// application or a transfer server - use EAP or ETS); 404 for an unknown name.
     pub async fn start_module(&self, name: &str) -> Result<ModuleStoppedResponse> {
@@ -82,12 +89,23 @@ impl Emm {
         self.client.call("set-instances", request).await
     }
 
+    /// The instance limits a module runs within, and where each comes from. 404 for an unknown
+    /// module; the name's case does not matter.
+    pub async fn get_instances(&self, name: &str) -> Result<GetInstancesResponse> {
+        self.client.call("get-instances", &json!({ "name": name })).await
+    }
+
     /// Sets a module's worker thread count (1..=256). Applied by cycling the instances, since a
     /// thread count is fixed when a process starts.
     pub async fn set_threads(&self, name: &str, threads: u32) -> Result<SetThreadsResponse> {
         self.client
             .call("set-threads", &json!({ "name": name, "threads": threads }))
             .await
+    }
+
+    /// The worker thread count a module's instances start with, and where it comes from.
+    pub async fn get_threads(&self, name: &str) -> Result<GetThreadsResponse> {
+        self.client.call("get-threads", &json!({ "name": name })).await
     }
 
     /// Sets the level a module's own output is logged at - `"trace"`, `"debug"`, `"info"`,
@@ -98,6 +116,11 @@ impl Emm {
         self.client
             .call("set-log-level", &json!({ "name": name, "level": level }))
             .await
+    }
+
+    /// The level a module's own output is logged at, set or configured.
+    pub async fn get_log_level(&self, name: &str) -> Result<GetLogLevelResponse> {
+        self.client.call("get-log-level", &json!({ "name": name })).await
     }
 
     // -------------------------------------------------------------------------------------------
