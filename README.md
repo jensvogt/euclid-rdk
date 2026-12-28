@@ -1,6 +1,10 @@
 # euclid-rdk
 
-[![CI](https://github.com/jensvogt/euclid-rdk/actions/workflows/ci.yml/badge.svg)](https://github.com/jensvogt/euclid-rdk/actions/workflows/ci.yml)
+![Release](https://img.shields.io/github/v/release/jensvogt/euclid-rdk)
+![Downloads](https://img.shields.io/crates/d/euclid-rdk?label=downloads)
+![License](https://img.shields.io/github/license/jensvogt/euclid-rdk)
+![Language](https://img.shields.io/github/languages/top/jensvogt/euclid-rdk)
+![CI](https://img.shields.io/github/actions/workflow/status/jensvogt/euclid-rdk/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/euclid-rdk.svg)](https://crates.io/crates/euclid-rdk)
 [![docs.rs](https://docs.rs/euclid-rdk/badge.svg)](https://docs.rs/euclid-rdk)
 
