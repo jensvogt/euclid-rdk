@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.7](https://github.com/jensvogt/euclid-rdk/compare/euclid-rdk-v0.1.6...euclid-rdk-v0.1.7) (2026-12-28)
+
+
+### Features
+
+* sync with the backend changes up to euclid-jdk 0.1.64 ([e3e9b5d](https://github.com/jensvogt/euclid-rdk/commit/e3e9b5d7ee9753d38a05434d83fb4966d3ec9c25))
+* sync with the backend changes up to euclid-jdk 0.1.64 ([d342f3f](https://github.com/jensvogt/euclid-rdk/commit/d342f3f3f936b5f6d1d05ccd75e345a082cf2705))
+
 ## [0.1.6](https://github.com/jensvogt/euclid-rdk/compare/euclid-rdk-v0.1.5...euclid-rdk-v0.1.6) (2026-12-10)
 
 
