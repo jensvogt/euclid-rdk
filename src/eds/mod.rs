@@ -62,6 +62,16 @@ impl Eds {
         self.client.call("list-zones", request).await
     }
 
+    /// Changes a zone's TTL, its description, or both; only what the request sets changes. The
+    /// zone's SOA serial moves, and the name server answers with the new TTL within a moment. A
+    /// zone cannot be renamed - create the new one and move its records.
+    ///
+    /// Fails with 400 if neither is given or the TTL is below 1, or 404 if no zone of that name
+    /// belongs to the account.
+    pub async fn update_zone(&self, request: &UpdateZoneRequest) -> Result<HostedZone> {
+        self.client.call("update-zone", request).await
+    }
+
     /// Deletes a zone and every record in it, returning how many record sets went with it. Names
     /// in it stop resolving at once; resolvers that cached them keep them for up to their TTL.
     ///
@@ -82,6 +92,20 @@ impl Eds {
     /// records.
     pub async fn put_record(&self, request: &PutRecordRequest) -> Result<RecordSet> {
         self.client.call("put-record", request).await
+    }
+
+    /// Changes part of an existing record set without resending the rest: its TTL, values removed
+    /// and values added. Removals happen first, so one call can swap one value for another. A value
+    /// to remove has to be there; one to add that is there already is not added twice. Values are
+    /// compared as encoded, so `"Host.Example.COM."` removes `"host.example.com"`. To replace the
+    /// whole set, use [`put_record`](Self::put_record).
+    ///
+    /// Fails with 400 if nothing is to change, a value to remove is not in the set, a value cannot
+    /// be encoded, or the result would leave the set empty (use
+    /// [`delete_record`](Self::delete_record)) or a CNAME with other than one value; or 404 if the
+    /// zone does not belong to the account or holds no such record set.
+    pub async fn update_record(&self, request: &UpdateRecordRequest) -> Result<RecordSet> {
+        self.client.call("update-record", request).await
     }
 
     /// Removes every record of one type at one name. A `name` of `None` is the apex (`"@"`).

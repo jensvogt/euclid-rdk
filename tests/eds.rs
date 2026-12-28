@@ -272,6 +272,79 @@ async fn list_records_sends_only_the_filters_that_are_set() {
 }
 
 #[tokio::test]
+async fn update_zone_sends_only_what_changes() {
+    let server = MockServer::start().await;
+    let eds = eds(&server, false).await;
+    let seen = mount(&server, "update-zone", 200, zone_json()).await;
+
+    let zone = eds
+        .update_zone(&UpdateZoneRequest {
+            ttl: Some(3600),
+            ..UpdateZoneRequest::new("corp.example")
+        })
+        .await
+        .unwrap();
+    assert_eq!(last(&seen).0, json!({ "name": "corp.example", "ttl": 3600 }));
+    assert_eq!(zone.ttl, 3600);
+    assert_eq!(zone.serial, 1795000000);
+
+    // An empty description is sent, since it clears the one there.
+    eds.update_zone(&UpdateZoneRequest {
+        description: Some(String::new()),
+        ..UpdateZoneRequest::new("corp.example")
+    })
+    .await
+    .unwrap();
+    assert_eq!(last(&seen).0, json!({ "name": "corp.example", "description": "" }));
+}
+
+#[tokio::test]
+async fn update_record_sends_the_values_to_add_and_remove_and_the_ttl_only_when_set() {
+    let server = MockServer::start().await;
+    let eds = eds(&server, false).await;
+    let seen = mount(
+        &server,
+        "update-record",
+        200,
+        json!({
+            "zone": "corp.example", "name": "www.corp.example", "type": "A", "ttl": 0,
+            "values": ["10.0.0.6", "10.0.0.7"], "created": "2026-11-22T10:00:00Z", "modified": "2026-11-25T10:00:00Z"
+        }),
+    )
+    .await;
+
+    let set = eds
+        .update_record(&UpdateRecordRequest {
+            add_values: vec!["10.0.0.7".into()],
+            remove_values: vec!["10.0.0.5".into()],
+            ..UpdateRecordRequest::new("corp.example", "www", "A")
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        last(&seen).0,
+        json!({ "zone": "corp.example", "name": "www", "type": "A",
+                "addValues": ["10.0.0.7"], "removeValues": ["10.0.0.5"] })
+    );
+    assert_eq!(set.values, vec!["10.0.0.6", "10.0.0.7"]);
+    assert_eq!(set.modified.as_deref(), Some("2026-11-25T10:00:00Z"));
+
+    // A TTL of 0 is sent - it puts the set back to the zone's - and the name defaults to the apex.
+    eds.update_record(&UpdateRecordRequest {
+        zone: "corp.example".into(),
+        record_type: "MX".into(),
+        ttl: Some(0),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        last(&seen).0,
+        json!({ "zone": "corp.example", "name": "@", "type": "MX", "ttl": 0, "addValues": [], "removeValues": [] })
+    );
+}
+
+#[tokio::test]
 async fn get_answer_parses_both_sections() {
     let server = MockServer::start().await;
     let eds = eds(&server, false).await;

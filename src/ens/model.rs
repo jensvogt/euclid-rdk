@@ -136,6 +136,24 @@ pub struct ListTopicsResponse {
     pub total: u64,
 }
 
+/// How many topics match a filter - the answer of
+/// [`Ens::get_topic_count`](super::Ens::get_topic_count).
+///
+/// The filter is echoed back because a bare number does not say what it counted: `prefix` and
+/// `match_type` are both `None` when every topic was counted, and `match_type` is
+/// [`MatchType::Prefix`] when a prefix was given without one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GetTopicCountResponse {
+    /// The caller's identity, when the server's answer carried it.
+    pub metadata: Option<Metadata>,
+    /// The text topic names were matched against; `None` when none was given.
+    pub prefix: Option<String>,
+    /// How `prefix` was matched; `None` when no prefix was given.
+    pub match_type: Option<MatchType>,
+    /// The number of matching topics.
+    pub count: u64,
+}
+
 /// A topic's name and ERN, as `create-topic` and `get-topic-ern` answer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]

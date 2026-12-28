@@ -7,10 +7,10 @@
 pub mod model;
 
 pub use model::*;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::service::ServiceClient;
-use crate::{Error, Result};
+use crate::{Error, MatchType, Result};
 
 /// The delivery protocol [`Ens::subscribe`] uses: an EQS queue. The only one there is for now.
 pub const PROTOCOL_SQS: &str = "SQS";
@@ -49,6 +49,42 @@ impl Ens {
     /// page.
     pub async fn list_topics(&self, request: &ListTopicsRequest) -> Result<ListTopicsResponse> {
         self.client.call("list-topics", request).await
+    }
+
+    /// Counts the topics whose name matches `prefix` the way `match_type` says (`None` is
+    /// [`MatchType::Prefix`]); an empty `prefix` counts every topic of the session's account and
+    /// namespace. The counterpart of `euclid-cli ens get-topic-count`.
+    ///
+    /// There is no count operation of its own: this is the `total` that `list-topics` already
+    /// answers with, which the server counts under the filter independently of the page. One
+    /// topic per page is asked for rather than none, since a page size of zero means "no paging"
+    /// and would send every topic back. An answer without a `total` is an [`Error::Json`] rather
+    /// than a count of zero; an unknown match type or a regular expression the server cannot
+    /// compile is refused with HTTP 400.
+    pub async fn get_topic_count(&self, prefix: &str, match_type: Option<MatchType>) -> Result<GetTopicCountResponse> {
+        let request = ListTopicsRequest {
+            prefix: prefix.to_owned(),
+            match_type,
+            page_size: 1,
+            page_index: 0,
+            ..Default::default()
+        };
+        let value = self.client.call_value("list-topics", &request).await?;
+        let Some(count) = value.get("total").and_then(Value::as_u64) else {
+            let message = format!("get-topic-count: the server's answer carries no total: {value}");
+            return Err(Error::Json(serde::de::Error::custom(message)));
+        };
+        let metadata: Option<Metadata> = match value.get("metadata") {
+            Some(metadata) if metadata.is_object() => Some(serde_json::from_value(metadata.clone())?),
+            _ => None,
+        };
+        let filtered = !prefix.is_empty();
+        Ok(GetTopicCountResponse {
+            metadata,
+            prefix: filtered.then(|| prefix.to_owned()),
+            match_type: filtered.then_some(match_type.unwrap_or_default()),
+            count,
+        })
     }
 
     /// Reads one topic by name, or by ERN if `name_or_ern` starts with `ern:`.

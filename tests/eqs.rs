@@ -7,8 +7,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use euclid_rdk::eqs::{CreateQueueRequest, ListQueuesRequest, SendMessageBatchRequest, SendMessageRequest, Variant};
-use euclid_rdk::{Eam, Eqs, Error};
+use euclid_rdk::eqs::{
+    CreateQueueRequest, ListMessagesRequest, ListQueuesRequest, SendMessageBatchRequest, SendMessageRequest, Variant,
+};
+use euclid_rdk::{Eam, Eqs, Error, MatchType};
 use serde_json::{json, Value};
 use wiremock::matchers::{body_json, header, method};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -346,17 +348,33 @@ async fn long_poll_repeats_until_messages_arrive() {
 }
 
 #[tokio::test]
-async fn long_poll_outlives_the_default_request_timeout() {
+async fn long_poll_outlives_the_request_timeout() {
     let server = MockServer::start().await;
-    let eqs = eqs(&server, true).await;
-    // The server holds the request past the client-wide 10 s default; the long poll's own
+    Mock::given(method("POST"))
+        .and(header("x-euclid-action", "login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "token": jwt(),
+            "metadata": { "region": "eu-central-1", "accountId": "000000000000", "user": "jvo" }
+        })))
+        .mount(&server)
+        .await;
+    let eqs = Eam::for_server(server.uri())
+        .credentials("jvo", "pw")
+        .no_cache()
+        .no_ca_cert()
+        .request_timeout(Duration::from_secs(1))
+        .login()
+        .await
+        .unwrap()
+        .eqs();
+    // The server holds the request past the session's 1 s request timeout; the long poll's own
     // timeout (wait 2 s + 10 s margin) must cover it.
     Mock::given(method("POST"))
         .and(header("x-euclid-action", "receive-messages"))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(json!({ "messages": [message("m-1")] }))
-                .set_delay(Duration::from_millis(10_500)),
+                .set_delay(Duration::from_millis(2_500)),
         )
         .mount(&server)
         .await;
@@ -364,7 +382,7 @@ async fn long_poll_outlives_the_default_request_timeout() {
     let started = Instant::now();
     let response = eqs.receive_messages(QUEUE, 1, 2).await.unwrap();
     assert_eq!(response.messages.len(), 1);
-    assert!(started.elapsed() >= Duration::from_secs(10));
+    assert!(started.elapsed() >= Duration::from_secs(2));
 }
 
 #[tokio::test]
@@ -639,4 +657,145 @@ async fn send_message_carries_system_attributes_apart_from_the_callers_own() {
             "priority": "HIGH"
         })
     );
+}
+
+#[tokio::test]
+async fn get_queue_count_asks_list_queues_for_one_page_and_returns_its_total() {
+    let server = MockServer::start().await;
+    let eqs = eqs(&server, true).await;
+    let seen = mount(
+        &server,
+        "list-queues",
+        json!({ "metadata": { "accountId": "000000000000", "region": "eu-central-1", "user": "jvo" },
+                "queues": [{ "name": "orders-dlq" }], "total": 23 }),
+    )
+    .await;
+
+    let answer = eqs
+        .get_queue_count("^orders-.*dlq$", Some(MatchType::Regex), true)
+        .await
+        .unwrap();
+    // One queue per page, not none: a page size of zero means "no paging" and would send every
+    // queue back just to read the total.
+    assert_eq!(
+        seen.lock().unwrap()[0],
+        json!({ "prefix": "^orders-.*dlq$", "matchType": "regex", "pageSize": 1, "pageIndex": 0,
+                "sortColumn": "name", "sortDirection": "asc", "includeInternal": true })
+    );
+    assert_eq!(answer.count, 23);
+    assert_eq!(answer.prefix.as_deref(), Some("^orders-.*dlq$"));
+    assert_eq!(answer.match_type, Some(MatchType::Regex));
+    assert!(answer.include_internal);
+    assert_eq!(answer.metadata.unwrap().user.as_deref(), Some("jvo"));
+}
+
+#[tokio::test]
+async fn get_queue_count_without_a_filter_echoes_none() {
+    let server = MockServer::start().await;
+    let eqs = eqs(&server, true).await;
+    let seen = mount(&server, "list-queues", json!({ "queues": [], "total": 5 })).await;
+
+    let answer = eqs.get_queue_count("", None, false).await.unwrap();
+    let body = seen.lock().unwrap()[0].clone();
+    assert_eq!(body["prefix"], "");
+    assert!(body.get("matchType").is_none(), "{body}");
+    assert_eq!(body["includeInternal"], false);
+    assert_eq!(answer.count, 5);
+    assert_eq!(answer.prefix, None);
+    assert_eq!(answer.match_type, None);
+    assert!(!answer.include_internal);
+    assert_eq!(answer.metadata, None);
+}
+
+#[tokio::test]
+async fn get_queue_count_echoes_a_bare_prefix_as_prefix_matched() {
+    let server = MockServer::start().await;
+    let eqs = eqs(&server, true).await;
+    mount(&server, "list-queues", json!({ "queues": [], "total": 2 })).await;
+
+    let answer = eqs.get_queue_count("ord", None, false).await.unwrap();
+    assert_eq!(answer.prefix.as_deref(), Some("ord"));
+    assert_eq!(answer.match_type, Some(MatchType::Prefix));
+    assert_eq!(answer.count, 2);
+}
+
+#[tokio::test]
+async fn get_queue_count_refuses_an_answer_without_a_total() {
+    let server = MockServer::start().await;
+    let eqs = eqs(&server, true).await;
+    mount(&server, "list-queues", json!({ "queues": [] })).await;
+
+    let err = eqs.get_queue_count("", None, false).await.unwrap_err();
+    assert!(matches!(err, Error::Json(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn get_queue_count_with_a_bad_regex_is_a_service_error() {
+    let server = MockServer::start().await;
+    let eqs = eqs(&server, true).await;
+    Mock::given(method("POST"))
+        .and(header("x-euclid-action", "list-queues"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({ "message": "invalid regex" })))
+        .mount(&server)
+        .await;
+
+    let err = eqs
+        .get_queue_count("(", Some(MatchType::Regex), false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Service { status: 400, .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn list_messages_sends_no_filter_by_default() {
+    let server = MockServer::start().await;
+    let eqs = eqs(&server, true).await;
+    let seen = mount(
+        &server,
+        "list-messages",
+        json!({ "messages": [message("m-1")], "total": 1 }),
+    )
+    .await;
+
+    let response = eqs
+        .list_messages(&ListMessagesRequest {
+            queue_ern: QUEUE.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        seen.lock().unwrap()[0],
+        json!({ "queueErn": QUEUE, "pageSize": 10, "pageIndex": 0, "sortColumn": "created",
+                "sortDirection": "asc" })
+    );
+    assert_eq!(response.total, 1);
+    assert_eq!(response.messages[0].message_id.as_deref(), Some("m-1"));
+}
+
+#[tokio::test]
+async fn list_messages_filters_bodies_by_regex() {
+    let server = MockServer::start().await;
+    let eqs = eqs(&server, true).await;
+    let seen = mount(
+        &server,
+        "list-messages",
+        json!({ "messages": [message("m-7")], "total": 1 }),
+    )
+    .await;
+
+    let response = eqs
+        .list_messages(&ListMessagesRequest {
+            queue_ern: QUEUE.into(),
+            prefix: "DLI417".into(),
+            match_type: Some(MatchType::Regex),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let body = seen.lock().unwrap()[0].clone();
+    assert_eq!(body["queueErn"], QUEUE);
+    assert_eq!(body["prefix"], "DLI417");
+    assert_eq!(body["matchType"], "regex");
+    assert_eq!(response.total, 1);
 }

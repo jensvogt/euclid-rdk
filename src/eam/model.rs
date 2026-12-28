@@ -125,6 +125,38 @@ pub struct RegisterResponse {
     pub user: User,
 }
 
+/// Body of `eam copy-user`: the user to copy, and the new user's id, password and email.
+///
+/// The email is required: it is unique across users, so the original's cannot be shared. The
+/// password is sent in clear and hashed before it is stored.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyUserRequest {
+    /// The user to copy.
+    pub user_id: String,
+    /// The new user's id; must not be taken.
+    pub new_user_id: String,
+    pub password: String,
+    /// The new user's email; must not be used by anybody else.
+    pub email: String,
+}
+
+/// Answer to `eam copy-user`: the new user, and how much of the original's standing came with
+/// them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CopyUserResponse {
+    pub metadata: Option<Metadata>,
+    /// The new user, as [`Session::get_user`](crate::Session::get_user) would report them.
+    pub user: User,
+    /// The user they were copied from.
+    pub copied_from: Option<String>,
+    /// Grants copied to the new user.
+    pub grants: u64,
+    /// User groups the new user was added to.
+    pub groups: u64,
+}
+
 /// Body of `eam change-userid`. Both ids are always named: there is no "me" default.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -191,6 +223,30 @@ pub struct UserGroup {
     pub created: Option<String>,
     #[serde(deserialize_with = "lenient_string")]
     pub modified: Option<String>,
+}
+
+/// Body of `eam copy-user-group`. `name` is the group to copy, by name or by ERN.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CopyUserGroupRequest {
+    pub name: String,
+    pub new_name: String,
+}
+
+/// Answer to `eam copy-user-group`: the new group, and how much of the original came with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CopyUserGroupResponse {
+    pub metadata: Option<Metadata>,
+    /// The new group, as [`Session::get_user_group`](crate::Session::get_user_group) would report
+    /// it - members included.
+    pub user_group: UserGroup,
+    /// The group it was copied from.
+    pub copied_from: Option<String>,
+    /// Members the new group has: all of the original's.
+    pub members: u64,
+    /// Grants copied to the new group.
+    pub grants: u64,
 }
 
 /// Paging and sorting for `list-user-groups`.

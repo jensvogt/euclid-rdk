@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 pub use model::*;
 
 use crate::service::{CallOptions, ServiceClient};
-use crate::{Error, Result};
+use crate::{Error, MatchType, Result};
 
 /// Extra time a long poll's request gets beyond the wait it asked for: the server answers at the
 /// end of the window, so a timeout of exactly that window would race the answer.
@@ -69,6 +69,53 @@ impl Eqs {
     /// administrator is not refused - they are simply left out.
     pub async fn list_queues(&self, request: &ListQueuesRequest) -> Result<ListQueuesResponse> {
         self.client.call("list-queues", request).await
+    }
+
+    /// Counts the queues whose name matches `prefix` the way `match_type` says (`None` is
+    /// [`MatchType::Prefix`]); an empty `prefix` counts every queue of the session's account and
+    /// namespace. The counterpart of `euclid-cli eqs get-queue-count`.
+    ///
+    /// There is no count operation of its own: this is the `total` that `list-queues` already
+    /// answers with, which the server counts under the filter independently of the page. One
+    /// queue per page is asked for rather than none, since a page size of zero means "no paging"
+    /// and would send every queue back. An answer without a `total` is an [`Error::Json`] rather
+    /// than a count of zero; an unknown match type or a regular expression the server cannot
+    /// compile is refused with HTTP 400.
+    ///
+    /// Euclid's own queues - the plumbing behind listeners and deliveries - are left out unless
+    /// `include_internal` is set, and that is honoured for administrators only: the same rule
+    /// [`list_queues`](Self::list_queues) follows.
+    pub async fn get_queue_count(
+        &self,
+        prefix: &str,
+        match_type: Option<MatchType>,
+        include_internal: bool,
+    ) -> Result<GetQueueCountResponse> {
+        let request = ListQueuesRequest {
+            prefix: prefix.to_owned(),
+            match_type,
+            page_size: 1,
+            page_index: 0,
+            include_internal,
+            ..Default::default()
+        };
+        let value = self.client.call_value("list-queues", &request).await?;
+        let Some(count) = value.get("total").and_then(Value::as_u64) else {
+            let message = format!("get-queue-count: the server's answer carries no total: {value}");
+            return Err(Error::Json(serde::de::Error::custom(message)));
+        };
+        let metadata: Option<Metadata> = match value.get("metadata") {
+            Some(metadata) if metadata.is_object() => Some(serde_json::from_value(metadata.clone())?),
+            _ => None,
+        };
+        let filtered = !prefix.is_empty();
+        Ok(GetQueueCountResponse {
+            metadata,
+            prefix: filtered.then(|| prefix.to_owned()),
+            match_type: filtered.then_some(match_type.unwrap_or_default()),
+            include_internal,
+            count,
+        })
     }
 
     /// Creates a queue with default settings (30 s visibility, 3 retries, 1 MiB, no DLQ, `MEDIUM`).

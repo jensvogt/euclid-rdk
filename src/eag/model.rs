@@ -252,8 +252,9 @@ pub struct UploadSpec {
     pub content_types: Vec<String>,
 }
 
-/// Body of `create-route` and `update-route`. Fields left `None` are not sent: on create the
-/// server applies its defaults, on update they stay as they are. `route_id` names the route.
+/// Body of `create-route` and `update-route`, and the changes of a [`CopyRouteRequest`]. Fields
+/// left `None` are not sent: on create the server applies its defaults, on update and copy they
+/// stay as they are. `route_id` names the route.
 ///
 /// A proxy route names either an application or a module (with its action), never both. An
 /// upload route names a `bucket` instead of either - naming a backend as well is refused - and
@@ -314,16 +315,71 @@ pub struct RouteRequest {
     pub content_types: Option<Vec<String>>,
 }
 
-/// Body of `list-routes`: the routes of the session's account and namespace whose *path* (not id)
-/// matches `prefix` the way `match_type` says.
+/// Body of `copy-route`: a new route made from the existing route `route_id`, with the fields of
+/// `changes` applied to the copy exactly as `update-route` would apply them.
 ///
-/// Every match type but `"regex"` treats the text literally, so `/api/v1.0` does not also match
-/// `/api/v1X0`. An unknown match type, or a regular expression that does not compile, is refused
+/// `changes.route_id` is ignored - `route_id` names the source and `new_route_id` the copy - so a
+/// [`RouteRequest`] built for an update can be reused as it is. Fields of `changes` left `None`
+/// are the source's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopyRouteRequest {
+    /// The route to copy, in the session's namespace.
+    pub route_id: String,
+    /// The copy's route ID; `None` keeps the source's, which only works when `changes.namespace`
+    /// moves the copy to another namespace.
+    pub new_route_id: Option<String>,
+    /// What the copy changes; it has to differ from the source in path, methods or namespace.
+    pub changes: RouteRequest,
+}
+
+impl CopyRouteRequest {
+    /// A copy of `route_id` named `new_route_id`, with nothing changed yet - set at least
+    /// `changes.path`, `changes.methods` or `changes.namespace` before sending it.
+    pub fn new(route_id: impl Into<String>, new_route_id: impl Into<String>) -> Self {
+        Self {
+            route_id: route_id.into(),
+            new_route_id: Some(new_route_id.into()),
+            changes: RouteRequest::default(),
+        }
+    }
+}
+
+/// The wire shape of a [`CopyRouteRequest`]: the changes flattened next to the two route IDs.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WireCopyRoute<'a> {
+    route_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_route_id: Option<&'a str>,
+    #[serde(flatten)]
+    changes: RouteRequest,
+}
+
+impl Serialize for CopyRouteRequest {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        WireCopyRoute {
+            route_id: &self.route_id,
+            new_route_id: self.new_route_id.as_deref(),
+            // Never sent twice: the source is `route_id`, not whatever the changes carry.
+            changes: RouteRequest {
+                route_id: None,
+                ..self.changes.clone()
+            },
+        }
+        .serialize(s)
+    }
+}
+
+/// Body of `list-routes`: the routes of the session's account and namespace whose *route ID* (not
+/// path) matches `prefix` the way `match_type` says.
+///
+/// Every match type but `"regex"` treats the text literally, so `orders.v1` does not also match
+/// `ordersXv1`. An unknown match type, or a regular expression that does not compile, is refused
 /// with 400.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListRoutesRequest {
-    /// The text paths are matched against; empty returns every route. Only a prefix under the
+    /// The text route IDs are matched against; empty returns every route. Only a prefix under the
     /// default match type.
     pub prefix: String,
     /// How `prefix` is matched; `None` is not sent and means [`MatchType::Prefix`], as every

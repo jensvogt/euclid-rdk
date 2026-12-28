@@ -5,7 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use euclid_rdk::eag::{ListRoutesRequest, Protocol, RouteAuthentication, RouteRequest, RouteType, UploadSpec};
+use euclid_rdk::eag::{
+    CopyRouteRequest, ListRoutesRequest, Protocol, RouteAuthentication, RouteRequest, RouteType, UploadSpec,
+};
 use euclid_rdk::{Eag, Eam, Error};
 use serde_json::{json, Value};
 use wiremock::matchers::{header, method};
@@ -168,8 +170,8 @@ async fn list_get_and_delete_routes() {
     let delete = mount(&server, "delete-route", json!({})).await;
     let eag = eag(&server, true).await;
 
-    let routes = eag.list_routes("/api").await.unwrap();
-    assert_eq!(last(&list).0, json!({ "prefix": "/api" }));
+    let routes = eag.list_routes("prod").await.unwrap();
+    assert_eq!(last(&list).0, json!({ "prefix": "prod" }));
     assert_eq!(routes.len(), 2);
     // A route the server describes without these fields reads as active, with unknown auth.
     assert!(routes[1].active);
@@ -404,15 +406,87 @@ async fn list_routes_sends_the_match_type_only_when_set() {
 
     let routes = eag
         .list_routes_with(&ListRoutesRequest {
-            prefix: "/export".into(),
+            prefix: "-export".into(),
             match_type: Some(euclid_rdk::MatchType::EndsWith),
         })
         .await
         .unwrap();
     assert_eq!(routes.len(), 1);
-    assert_eq!(last(&seen).0, json!({ "prefix": "/export", "matchType": "endsWith" }));
+    assert_eq!(last(&seen).0, json!({ "prefix": "-export", "matchType": "endsWith" }));
 
     // Without a match type the server's prefix default applies, so it stays off the wire.
-    eag.list_routes("/supp").await.unwrap();
-    assert_eq!(last(&seen).0, json!({ "prefix": "/supp" }));
+    eag.list_routes("supp").await.unwrap();
+    assert_eq!(last(&seen).0, json!({ "prefix": "supp" }));
+}
+
+#[tokio::test]
+async fn copy_route_sends_the_source_the_new_id_and_only_the_changes() {
+    let server = MockServer::start().await;
+    let mut answer = route_json();
+    answer["routeId"] = json!("produkte-v2");
+    answer["path"] = json!("/api/v2/produkte");
+    let seen = mount(&server, "copy-route", answer).await;
+    let eag = eag(&server, true).await;
+
+    let copy = eag
+        .copy_route(&CopyRouteRequest {
+            changes: RouteRequest {
+                // Ignored: the source is the request's own route_id.
+                route_id: Some("elsewhere".into()),
+                path: Some("/api/v2/produkte".into()),
+                active: Some(false),
+                ..Default::default()
+            },
+            ..CopyRouteRequest::new("produkte", "produkte-v2")
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        last(&seen).0,
+        json!({ "routeId": "produkte", "newRouteId": "produkte-v2", "path": "/api/v2/produkte", "active": false })
+    );
+    assert_eq!(copy.route_id.as_deref(), Some("produkte-v2"));
+    assert_eq!(copy.path.as_deref(), Some("/api/v2/produkte"));
+
+    // Into another namespace the copy may keep the source's name, so none is sent.
+    eag.copy_route(&CopyRouteRequest {
+        route_id: "produkte".into(),
+        new_route_id: None,
+        changes: RouteRequest {
+            namespace: Some("production".into()),
+            ..Default::default()
+        },
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        last(&seen).0,
+        json!({ "routeId": "produkte", "namespace": "production" })
+    );
+}
+
+#[tokio::test]
+async fn rename_route_sends_both_names() {
+    let server = MockServer::start().await;
+    let mut answer = route_json();
+    answer["routeId"] = json!("products");
+    answer["ern"] = json!("ern:eag:eu-central-1:000000000000:development:route:products");
+    let seen = mount(&server, "rename-route", answer).await;
+
+    let route = eag(&server, true)
+        .await
+        .rename_route("produkte", "products")
+        .await
+        .unwrap();
+    assert_eq!(
+        last(&seen).0,
+        json!({ "routeId": "produkte", "newRouteId": "products" })
+    );
+    assert_eq!(route.route_id.as_deref(), Some("products"));
+    assert_eq!(
+        route.ern.as_deref(),
+        Some("ern:eag:eu-central-1:000000000000:development:route:products")
+    );
+    // Everything but the name is the route's as it was.
+    assert_eq!(route.path.as_deref(), Some("/api/produkte"));
 }

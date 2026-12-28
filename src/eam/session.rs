@@ -420,6 +420,26 @@ impl Session {
         self.eam_field("change-userid", &request, "user").await
     }
 
+    /// Creates a new user who stands where an existing one stands. Requires administrator
+    /// privileges.
+    ///
+    /// Copied: the account and region, whether login is enabled, every role grant the user holds
+    /// (same role, namespaces and resources, recorded as granted by the caller) and membership of
+    /// every user group they are in - the administrators group included, so a copy of an
+    /// administrator is one. Not copied: the user id, password and email, which are the new user's
+    /// own; the access keys, federated identity and sessions, each a way of *being* the original;
+    /// and the history - audit records and owners still name the original. The original is not
+    /// changed. A user whose login is disabled is copied with login disabled: the password is
+    /// stored but not usable until login is enabled.
+    ///
+    /// Returns the new user, the user copied from, and how many grants and group memberships came
+    /// along. The server refuses with 400 (a field missing, or both ids the same), 403, 404 (no
+    /// such user) or 409 (the new id or the email is taken). If copying the grants or groups fails
+    /// partway, the new user is removed again rather than left holding half the rights.
+    pub async fn copy_user(&self, request: &CopyUserRequest) -> Result<CopyUserResponse> {
+        self.eam("copy-user", request).await
+    }
+
     /// Gives a user a different email address. Requires administrator privileges.
     ///
     /// The user is always named, since an address is a way in (login accepts it in place of the
@@ -467,6 +487,28 @@ impl Session {
             "userGroup",
         )
         .await
+    }
+
+    /// Creates a new user group that is everything an existing one is, under another name.
+    /// Requires administrator privileges.
+    ///
+    /// `name_or_ern` names the group to copy, by name or by ERN. Copied: the account, region and
+    /// description, every member, and every role grant the group holds (same role, namespaces and
+    /// resources, recorded as granted by the caller) - a group's rights are its grants, so a copy
+    /// without them would give its members nothing. Not copied: the name and the ERN built from it,
+    /// and what a name means rather than holds: a copy of the `administrator` group has the same
+    /// members and grants but makes nobody an administrator. The original is not changed.
+    ///
+    /// Returns the new group, the group copied from, and how many members and grants came along.
+    /// The server refuses with 400 (a field missing, or the new name is an ERN or the original's
+    /// own), 403, 404 (no such group) or 409 (the new name is taken). If copying the grants fails
+    /// partway, the new group is removed again.
+    pub async fn copy_user_group(&self, name_or_ern: &str, new_name: &str) -> Result<CopyUserGroupResponse> {
+        let request = CopyUserGroupRequest {
+            name: name_or_ern.into(),
+            new_name: new_name.into(),
+        };
+        self.eam("copy-user-group", &request).await
     }
 
     /// Lists user groups, filtered by `request.prefix` as `request.match_type` says.

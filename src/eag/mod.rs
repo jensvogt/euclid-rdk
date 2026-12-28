@@ -110,18 +110,52 @@ impl Eag {
         .await
     }
 
-    /// Lists the routes of this session's account and namespace whose path starts with
-    /// `path_prefix` (empty for all).
-    pub async fn list_routes(&self, path_prefix: &str) -> Result<Vec<Route>> {
+    /// Creates a route from an existing one: everything the source has, with the fields of
+    /// `request.changes` changed exactly as [`update_route`](Self::update_route) would change them,
+    /// stored under its own route ID. The source is not touched.
+    ///
+    /// A copy cannot answer for the same path and methods as its source in the same namespace, so
+    /// it has to differ in at least one of path, methods or namespace (409 otherwise). Copied into
+    /// another namespace it keeps the source's route ID unless `new_route_id` names another; within
+    /// the same namespace a `new_route_id` is needed. The result is checked as a whole, as an update
+    /// is: the application has to exist in the copy's namespace (404), and an upload route still
+    /// needs a bucket and authentication (400). Set `changes.active` to `Some(false)` to create
+    /// the copy out of service.
+    pub async fn copy_route(&self, request: &CopyRouteRequest) -> Result<Route> {
+        self.client.call("copy-route", request).await
+    }
+
+    /// Gives a route another name. Its path, backend, authentication, state and namespace stay as
+    /// they are, and so does what the gateway serves - the rename is a single change, so the
+    /// gateway never sees the route twice or not at all. Its ERN changes with the name, so a grant
+    /// naming the old ERN no longer matches it.
+    ///
+    /// Fails with 400 if `new_route_id` is empty or the route's current name, 404 if there is no
+    /// such route, or 409 if `new_route_id` is taken or the route is declared by an application's
+    /// `euclid/` folder - rename it there and apply the application instead. To move a route to
+    /// another namespace, [`copy_route`](Self::copy_route) it and then
+    /// [`delete_route`](Self::delete_route) the original.
+    pub async fn rename_route(&self, route_id: &str, new_route_id: &str) -> Result<Route> {
+        self.client
+            .call(
+                "rename-route",
+                &json!({ "routeId": route_id, "newRouteId": new_route_id }),
+            )
+            .await
+    }
+
+    /// Lists the routes of this session's account and namespace whose route ID starts with
+    /// `route_id_prefix` (empty for all).
+    pub async fn list_routes(&self, route_id_prefix: &str) -> Result<Vec<Route>> {
         self.list_routes_with(&ListRoutesRequest {
-            prefix: path_prefix.into(),
+            prefix: route_id_prefix.into(),
             match_type: None,
         })
         .await
     }
 
-    /// Lists the routes whose path matches the request's search text the way it asks - as a
-    /// prefix, a suffix, a substring or a regular expression: "every route ending in `/export`",
+    /// Lists the routes whose route ID matches the request's search text the way it asks - as a
+    /// prefix, a suffix, a substring or a regular expression: "every route ending in `-export`",
     /// say. An unknown match type or a regular expression that does not compile is refused with
     /// 400.
     pub async fn list_routes_with(&self, request: &ListRoutesRequest) -> Result<Vec<Route>> {

@@ -2,7 +2,7 @@
 //! administrator session.
 //!
 //! ```sh
-//! EUCLID_URL=https://localhost:5566 cargo run --example eag [-- <path-prefix>]
+//! EUCLID_URL=https://localhost:5566 cargo run --example eag [-- <route-id-prefix>]
 //! ```
 
 use euclid_rdk::Euclid;

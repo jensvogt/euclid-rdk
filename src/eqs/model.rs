@@ -140,6 +140,26 @@ pub struct ListQueuesResponse {
     pub total: u64,
 }
 
+/// How many queues match a filter - the answer of
+/// [`Eqs::get_queue_count`](super::Eqs::get_queue_count).
+///
+/// The filter is echoed back because a bare number does not say what it counted: `prefix` and
+/// `match_type` are both `None` when every queue was counted, and `match_type` is
+/// [`MatchType::Prefix`] when a prefix was given without one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GetQueueCountResponse {
+    /// The caller's identity, when the server's answer carried it.
+    pub metadata: Option<Metadata>,
+    /// The text queue names were matched against; `None` when none was given.
+    pub prefix: Option<String>,
+    /// How `prefix` was matched; `None` when no prefix was given.
+    pub match_type: Option<MatchType>,
+    /// Whether euclid's own queues were asked for; honoured for administrators only.
+    pub include_internal: bool,
+    /// The number of matching queues.
+    pub count: u64,
+}
+
 /// Body of `create-queue`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -438,11 +458,25 @@ pub struct ReceiveMessagesResponse {
     pub messages: Vec<Message>,
 }
 
-/// Paging and sorting for `list-messages`, which reads a queue without consuming it.
+/// Paging, sorting and filtering for `list-messages`, which reads a queue without consuming it.
+///
+/// The body filter is `prefix`, named like the search text of every other listing, and
+/// `match_type` says how it is compared - `MatchType::Regex` with `"DLI417"` finds every message
+/// whose body mentions DLI417. `total` in the answer then counts the matching messages. Every
+/// message of the queue is tested, so on a queue holding millions of messages a filter is slow.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListMessagesRequest {
     pub queue_ern: String,
+    /// The text message bodies are matched against, the way `match_type` says; empty (the
+    /// default) lists every message, and is then left off the wire.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+    /// How `prefix` is matched against the bodies; `None` (the default) is
+    /// [`MatchType::Prefix`]. A regular expression the server cannot compile is refused with
+    /// HTTP 400 rather than quietly matching nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_type: Option<MatchType>,
     pub page_size: u64,
     pub page_index: u64,
     pub sort_column: String,
@@ -453,6 +487,8 @@ impl Default for ListMessagesRequest {
     fn default() -> Self {
         Self {
             queue_ern: String::new(),
+            prefix: String::new(),
+            match_type: None,
             page_size: 10,
             page_index: 0,
             sort_column: "created".into(),
