@@ -15,7 +15,7 @@ pub use model::*;
 use serde_json::{json, Value};
 
 use crate::service::ServiceClient;
-use crate::Result;
+use crate::{MatchType, Result};
 
 /// EAG operations, obtained from [`Session::eag`](crate::Session::eag).
 ///
@@ -165,6 +165,17 @@ impl Eag {
             .map(Option::unwrap_or_default)
     }
 
+    /// Counts the routes of this session's account and namespace whose route ID matches `prefix` the
+    /// way `match_type` says (`None` is [`MatchType::Prefix`]); an empty `prefix` counts them all.
+    /// The filter is the one [`list_routes_with`](Self::list_routes_with) takes, so the two agree.
+    pub async fn get_route_count(&self, prefix: &str, match_type: Option<MatchType>) -> Result<GetRouteCountResponse> {
+        let request = ListRoutesRequest {
+            prefix: prefix.into(),
+            match_type,
+        };
+        self.client.call("get-route-count", &request).await
+    }
+
     pub async fn get_route(&self, route_id: &str) -> Result<Route> {
         self.client.call("get-route", &json!({ "routeId": route_id })).await
     }
@@ -175,6 +186,47 @@ impl Eag {
         self.client
             .call_unit("delete-route", &json!({ "routeId": route_id }))
             .await
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Allowed sources
+    // -----------------------------------------------------------------------------------------
+
+    /// The addresses and CIDR ranges a route answers. An empty list is a route open to everybody;
+    /// [`restricted`](AllowedSourcesResponse::restricted) says so outright.
+    pub async fn list_allowed_sources(&self, route_id: &str) -> Result<AllowedSourcesResponse> {
+        self.client
+            .call("list-allowed-sources", &json!({ "routeId": route_id }))
+            .await
+    }
+
+    /// Lets further addresses (`"10.1.2.3"`) or CIDR ranges (`"10.1.0.0/16"`) use a route.
+    ///
+    /// The first source added to an open route **closes it to everybody else**. One already listed
+    /// is not an error and is left out of [`added`](AllowedSourcesResponse::added). Naming none, or
+    /// one that does not parse, is refused with 400; an unknown route is a 404.
+    pub async fn add_allowed_sources(&self, route_id: &str, sources: &[&str]) -> Result<AllowedSourcesResponse> {
+        self.client
+            .call(
+                "add-allowed-source",
+                &json!({ "routeId": route_id, "sources": sources }),
+            )
+            .await
+    }
+
+    /// Stops addresses or CIDR ranges using a route: all of them, or none if one is not listed
+    /// (404, naming it).
+    ///
+    /// Removing the last source would open the route to everybody, so it is refused with 409 unless
+    /// `open` says that is what is wanted.
+    pub async fn remove_allowed_sources(
+        &self,
+        route_id: &str,
+        sources: &[&str],
+        open: bool,
+    ) -> Result<AllowedSourcesResponse> {
+        let body = json!({ "routeId": route_id, "sources": sources, "open": open });
+        self.client.call("remove-allowed-source", &body).await
     }
 
     // -----------------------------------------------------------------------------------------

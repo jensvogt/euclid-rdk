@@ -6,14 +6,25 @@
 
 pub mod model;
 
+use std::collections::BTreeMap;
+
 pub use model::*;
 use serde_json::{json, Value};
 
 use crate::service::ServiceClient;
 use crate::{Error, MatchType, Result};
 
-/// The delivery protocol [`Ens::subscribe`] uses: an EQS queue. The only one there is for now.
+/// The delivery protocol [`Ens::subscribe`] uses: an EQS queue, named by its ERN.
 pub const PROTOCOL_SQS: &str = "SQS";
+
+/// Stores every message as an object in an ESM bucket, named by its ERN, under
+/// `<topic>/<yyyy>/<mm>/<dd>/<messageId>.<json|xml|txt>`. Subscribing needs `esm:put-object` on the
+/// bucket (403 otherwise).
+pub const PROTOCOL_ESM: &str = "ESM";
+
+/// Sends every message to an email address, the `subject` attribute (or else the topic's name) as
+/// its subject. Refused with 400 unless the installation has email enabled and allows the address.
+pub const PROTOCOL_EMAIL: &str = "EMAIL";
 
 /// ENS operations, obtained from [`Session::ens`](crate::Session::ens).
 ///
@@ -314,15 +325,57 @@ impl Ens {
         self.subscribe_with_protocol(topic_ern, PROTOCOL_SQS, target_ern).await
     }
 
-    /// Subscribes `target_ern` to the topic with an explicit delivery protocol.
+    /// Subscribes a target to the topic with an explicit delivery protocol: a queue
+    /// ([`PROTOCOL_SQS`]), a bucket ([`PROTOCOL_ESM`]) or an email address ([`PROTOCOL_EMAIL`]).
     pub async fn subscribe_with_protocol(
         &self,
         topic_ern: &str,
         protocol: &str,
         target_ern: &str,
     ) -> Result<Subscription> {
-        let body = json!({ "sourceErn": topic_ern, "type": protocol, "targetErn": target_ern });
+        self.subscribe_with(&SubscribeRequest {
+            protocol: protocol.into(),
+            ..SubscribeRequest::new(topic_ern, target_ern)
+        })
+        .await
+    }
+
+    /// Subscribes with every option, among them a filter on the messages' attributes.
+    ///
+    /// Subscribing the same target again keeps the subscription, its ERN and its status. It
+    /// replaces the filter only when the request carries one; use
+    /// [`set_subscription_filter`](Self::set_subscription_filter) to remove it.
+    pub async fn subscribe_with(&self, request: &SubscribeRequest) -> Result<Subscription> {
+        let mut body = json!({
+            "sourceErn": request.topic_ern,
+            // The server compares the type exactly.
+            "type": request.protocol.to_ascii_uppercase(),
+            "targetErn": request.target,
+        });
+        if !request.filter.is_empty() {
+            body["filter"] = json!(request.filter);
+        }
         self.client.call("subscribe", &body).await
+    }
+
+    /// Pauses a subscription ([`SUBSCRIPTION_INACTIVE`]) or resumes it ([`SUBSCRIPTION_ACTIVE`]).
+    /// What is published while it is paused is **not** delivered later; to hold messages back
+    /// instead, [`stop_topic`](Self::stop_topic).
+    pub async fn set_subscription_status(&self, subscription_ern: &str, status: &str) -> Result<Subscription> {
+        let body = json!({ "ern": subscription_ern, "status": status });
+        self.client.call("set-subscription-status", &body).await
+    }
+
+    /// Replaces the filter of a subscription: message attribute names, each with the regular
+    /// expression its value has to match. An empty filter removes it, so every message is
+    /// delivered again. See [`SubscribeRequest::filter`] for how a filter is matched.
+    pub async fn set_subscription_filter(
+        &self,
+        subscription_ern: &str,
+        filter: &BTreeMap<String, String>,
+    ) -> Result<Subscription> {
+        let body = json!({ "ern": subscription_ern, "filter": filter });
+        self.client.call("set-subscription-filter", &body).await
     }
 
     pub async fn unsubscribe(&self, subscription_ern: &str) -> Result<()> {
@@ -335,5 +388,11 @@ impl Ens {
         self.client
             .call("list-subscriptions", &json!({ "topicErn": topic_ern }))
             .await
+    }
+
+    /// Lists the emails a topic's [`PROTOCOL_EMAIL`] subscriptions still have to send, or failed to;
+    /// one that was sent is gone from here.
+    pub async fn list_emails(&self, request: &ListEmailsRequest) -> Result<ListEmailsResponse> {
+        self.client.call("list-emails", request).await
     }
 }

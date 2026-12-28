@@ -10,8 +10,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use euclid_rdk::eap::{
     ApplicationType, AssignInstanceRequest, CreateApplicationRequest, EgressLimiter, EgressLimits, EgressTimeout,
-    ListApplicationsRequest, RedeployApplicationRequest, ScaleApplicationRequest, SetApplicationLimitsRequest,
-    UpdateApplicationRequest,
+    ListApplicationsRequest, ListJobRunsRequest, RedeployApplicationRequest, ScaleApplicationRequest,
+    SetApplicationLimitsRequest, UpdateApplicationRequest,
 };
 use euclid_rdk::{Eam, Eap, Error};
 use serde_json::{json, Value};
@@ -778,6 +778,7 @@ async fn list_applications_can_match_other_than_a_prefix() {
         .list_applications_with(&ListApplicationsRequest {
             prefix: "ill".into(),
             match_type: Some(euclid_rdk::MatchType::Contains),
+            application_type: Some(ApplicationType::Job),
         })
         .await
         .unwrap();
@@ -788,7 +789,7 @@ async fn list_applications_can_match_other_than_a_prefix() {
     assert_eq!(
         bodies(&listed),
         [
-            json!({ "prefix": "ill", "matchType": "contains" }),
+            json!({ "prefix": "ill", "matchType": "contains", "type": "JOB" }),
             json!({ "prefix": "bill" }),
         ]
     );
@@ -1005,4 +1006,268 @@ async fn an_egress_permit_without_limits_reads_as_none() {
     assert!(answer.granted);
     assert_eq!(answer.limits, None);
     assert_eq!(answer.application_id, None);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Job runs
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn job_runs_are_listed_and_removed() {
+    let server = MockServer::start().await;
+    let eap = eap(&server, true).await;
+    let list = mount(
+        &server,
+        "list-job-runs",
+        json!({ "applicationId": "nightly", "type": "JOB", "total": 12, "runs": [
+            { "runId": "r-2", "instanceId": "i-1", "node": "", "host": "h", "pid": 42, "state": "RUNNING",
+              "startedAt": "2026-12-28T01:00:00Z", "elapsedMs": 1500 },
+            { "runId": "r-1", "instanceId": "i-1", "state": "CRASHED", "startedAt": "2026-12-27T01:00:00Z",
+              "endedAt": "2026-12-27T01:00:09Z", "elapsedMs": 9000, "exit": "exit code 1" }
+        ] }),
+    )
+    .await;
+    let clear = mount(
+        &server,
+        "clear-job-history",
+        json!({ "applicationId": "nightly", "removed": 11 }),
+    )
+    .await;
+    let delete = mount(
+        &server,
+        "delete-job-run",
+        json!({ "applicationId": "nightly", "runId": "r-1", "deleted": true }),
+    )
+    .await;
+
+    let listed = eap.list_job_runs(&ListJobRunsRequest::new("nightly")).await.unwrap();
+    assert_eq!(
+        bodies(&list),
+        [json!({ "applicationId": "nightly", "pageSize": 50, "pageIndex": 0 })]
+    );
+    assert_eq!((listed.application_type, listed.total), (ApplicationType::Job, 12));
+    assert!(listed.runs[0].is_running());
+    assert_eq!((listed.runs[0].pid, listed.runs[0].elapsed_ms), (42, 1500));
+    assert!(!listed.runs[1].is_running());
+    assert_eq!(listed.runs[1].pid, -1);
+    assert_eq!(listed.runs[1].exit.as_deref(), Some("exit code 1"));
+
+    assert_eq!(eap.clear_job_history("nightly").await.unwrap().removed, 11);
+    assert_eq!(bodies(&clear), [json!({ "applicationId": "nightly" })]);
+    assert!(eap.delete_job_run("nightly", "r-1").await.unwrap().deleted);
+    assert_eq!(bodies(&delete), [json!({ "applicationId": "nightly", "runId": "r-1" })]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Application logs
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(feature = "ws")]
+mod logs {
+    use euclid_rdk::eap::{LogFrame, LogsRequest};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request as WsRequest, Response as WsResponse};
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::*;
+
+    /// What a client sent: its handshake headers and its first frame.
+    type Received = Arc<Mutex<Option<(Vec<(String, String)>, Value)>>>;
+
+    /// A gateway for one connection: answers the subscription with `frames`, then closes the
+    /// connection or leaves it open and quiet.
+    // The handshake callback's signature, large error type included, is tungstenite's.
+    #[allow(clippy::result_large_err)]
+    async fn gateway(frames: Vec<Value>, close: bool) -> (String, Received) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let received = Received::default();
+        let record = received.clone();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut headers = Vec::new();
+            let callback = |req: &WsRequest, res: WsResponse| {
+                for (name, value) in req.headers() {
+                    headers.push((name.to_string(), value.to_str().unwrap_or_default().to_owned()));
+                }
+                Ok(res)
+            };
+            let mut socket = tokio_tungstenite::accept_hdr_async(tcp, callback).await.unwrap();
+            let Some(Ok(Message::Text(subscribe))) = socket.next().await else {
+                panic!("no subscription")
+            };
+            *record.lock().unwrap() = Some((headers, serde_json::from_str(subscribe.as_str()).unwrap()));
+            for frame in frames {
+                socket.send(Message::Text(frame.to_string().into())).await.unwrap();
+            }
+            if close {
+                socket.close(None).await.unwrap();
+            }
+            while let Some(Ok(_)) = socket.next().await {}
+        });
+        (url, received)
+    }
+
+    async fn eap_at(url: &str) -> Eap {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials");
+        let credentials = json!({
+            "token": jwt(), "userId": "jvo", "accountId": "000000000000", "region": "eu-central-1",
+            "isAdmin": true, "baseUrl": url, "namespace": "development",
+            "accessKeyId": "AKIATEST", "secretAccessKey": "secret"
+        });
+        std::fs::write(&path, credentials.to_string()).unwrap();
+        Eam::for_server(url)
+            .credentials_file(path)
+            .no_ca_cert()
+            .login()
+            .await
+            .unwrap()
+            .eap()
+    }
+
+    fn ack(targets: Value) -> Value {
+        json!({ "type": "logs-ack", "id": "x", "subscription": "s-1", "applicationId": "billing", "targets": targets })
+    }
+
+    fn batch(instance: &str, end: bool, lines: &[&str]) -> Value {
+        let entries: Vec<Value> = lines
+            .iter()
+            .map(|l| json!({ "timestamp": "2026-12-28T10:00:00.000Z", "level": "info", "stream": "stdout", "message": l }))
+            .collect();
+        json!({ "type": "log", "subscription": "s-1", "applicationId": "billing", "instanceId": instance,
+                "node": "", "host": "h", "backlog": true, "backlogEnd": end, "entries": entries })
+    }
+
+    #[tokio::test]
+    async fn a_stream_subscribes_and_hands_out_frames_until_closed() {
+        let (url, received) = gateway(
+            vec![
+                ack(json!([{ "instanceId": "i-1" }])),
+                json!({ "type": "novelty" }),
+                batch("i-1", true, &["hello"]),
+                json!({ "type": "lag", "dropped": 4 }),
+            ],
+            true,
+        )
+        .await;
+        let eap = eap_at(&url).await;
+
+        let request = LogsRequest {
+            instance_id: Some("i-1".into()),
+            lines: 10,
+            ..LogsRequest::new("billing")
+        };
+        let mut stream = eap.stream_logs(&request).await.unwrap();
+        let Some(Ok(LogFrame::Ack(ack))) = stream.next().await else {
+            panic!()
+        };
+        // Available unless the gateway says otherwise.
+        assert!(ack.targets[0].available);
+        let Some(Ok(LogFrame::Log(log))) = stream.next().await else {
+            panic!()
+        };
+        assert!(log.backlog && log.backlog_end);
+        assert_eq!(log.entries[0].message.as_deref(), Some("hello"));
+        let lag = stream.next().await.unwrap().unwrap();
+        assert_eq!(lag, LogFrame::Lag { dropped: 4 });
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
+
+        let (headers, mut frame) = received.lock().unwrap().take().unwrap();
+        assert!(frame["id"].as_str().unwrap().starts_with("logs-"));
+        frame.as_object_mut().unwrap().remove("id");
+        assert_eq!(
+            frame,
+            json!({ "type": "logs-subscribe", "applicationId": "billing", "instanceId": "i-1", "lines": 10 })
+        );
+        let header = |name: &str| headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+        assert_eq!(header("x-euclid-target"), Some("gateway"));
+        assert_eq!(header("x-euclid-action"), Some("websocket"));
+        assert_eq!(header("x-euclid-namespace"), Some("development"));
+        assert!(header("authorization").unwrap().contains("/gateway/aws4_request"));
+    }
+
+    #[tokio::test]
+    async fn a_tail_ends_when_every_available_instance_has_sent_its_backlog() {
+        // The connection stays open, so returning at all is down to the backlog ends.
+        let (url, _) = gateway(
+            vec![
+                ack(
+                    json!([{ "instanceId": "i-1", "available": true }, { "instanceId": "i-2", "available": true },
+                           { "instanceId": "i-3", "node": "worker-9", "available": false }]),
+                ),
+                batch("i-1", false, &["a"]),
+                batch("i-2", true, &["x"]),
+                json!({ "type": "lag", "dropped": 1 }),
+                batch("i-1", true, &["b"]),
+            ],
+            false,
+        )
+        .await;
+        let logs = eap_at(&url)
+            .await
+            .tail_logs(&LogsRequest::new("billing"))
+            .await
+            .unwrap();
+
+        assert_eq!(logs.application_id.as_deref(), Some("billing"));
+        let lines: Vec<_> = logs.entries("i-1").filter_map(|e| e.message.as_deref()).collect();
+        assert_eq!(lines, ["a", "b"]);
+        assert_eq!(logs.entries("i-2").count(), 1);
+        assert_eq!(logs.dropped, 1);
+        let skipped: Vec<_> = logs.skipped().filter_map(|t| t.node.as_deref()).collect();
+        assert_eq!(skipped, ["worker-9"]);
+    }
+
+    #[tokio::test]
+    async fn a_tail_without_a_readable_instance_returns_at_once() {
+        let (url, _) = gateway(vec![ack(json!([]))], false).await;
+        let logs = eap_at(&url)
+            .await
+            .tail_logs(&LogsRequest::new("billing"))
+            .await
+            .unwrap();
+        assert!(logs.batches.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_tail_cut_short_returns_what_arrived_but_only_after_the_ack() {
+        let targets = json!([{ "instanceId": "i-1" }]);
+        let (url, _) = gateway(vec![ack(targets), batch("i-1", false, &["a"])], true).await;
+        let logs = eap_at(&url)
+            .await
+            .tail_logs(&LogsRequest::new("billing"))
+            .await
+            .unwrap();
+        assert_eq!(logs.entries("i-1").count(), 1);
+
+        let (url, _) = gateway(vec![], true).await;
+        let err = eap_at(&url).await.tail_logs(&LogsRequest::new("billing")).await;
+        assert!(matches!(err, Err(Error::Io(_))), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_subscription_and_a_quiet_gateway_are_errors() {
+        let refusal = json!({ "type": "error", "status": 404, "message": "Application not found: billing" });
+        let (url, _) = gateway(vec![refusal], false).await;
+        let err = eap_at(&url)
+            .await
+            .tail_logs(&LogsRequest::new("billing"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), Some(404));
+
+        let (url, _) = gateway(vec![ack(json!([{ "instanceId": "i-1" }]))], false).await;
+        let err = eap_at(&url)
+            .await
+            .tail_logs_with_timeout(&LogsRequest::new("billing"), Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+
+        let err = eap_at(&url).await.tail_logs(&LogsRequest::new("")).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)));
+    }
 }

@@ -139,7 +139,7 @@ let group = session.copy_user_group("editors", "editors-2027").await?;   // name
 Also available: `register` (returns the stored user, ERN included), `delete_user`, `reset_password`,
 `change_namespace`, `switch_account`, `refresh_session`, `logout`,
 access keys (`create_access_key`, `list_access_keys`, `delete_access_key`), user groups, accounts,
-namespaces, roles (`create_role`, `update_role`, `get_role`, `list_roles`, `delete_role`),
+namespaces (`get_namespace` takes a name or an ERN), roles (`create_role`, `update_role`, `get_role`, `list_roles`, `delete_role`),
 `list_grants`, `list_permissions` and `describe_permissions` (the permissions plus the modules they
 come from, and those that are never grantable).
 
@@ -177,7 +177,7 @@ reports refused entries in `failed`. A short poll (`wait_time` 0) checks the mes
 and trusts a zero only for 10 s (`zero_count_trust`). Also: `list_queues`, `get_queue`,
 `get_queue_ern`, `exists_queue`, `get_message_count`, `list_messages` (peek without consuming),
 `purge_queue`, `stop_queue`/`start_queue`, `set_queue_visibility`/`delay`/`max_message_length`,
-`redrive_dlq`, tags, message attributes and `update_message_body`. Queue names resolve within the
+`redrive_dlq`, tags, message attributes, `set_message_visibility` and `update_message_body`. Queue names resolve within the
 session's namespace; an ERN always works.
 
 `ListQueuesRequest::match_type` says how `prefix` is matched (`MatchType::Prefix`, the default
@@ -214,6 +214,21 @@ and `start_topic` releases the backlog. Also: `list_messages`/`get_message`/`get
 (read without consuming), message attributes, `update_message_body`, `resend_messages` (a replay,
 so subscribers must be idempotent), tags, `set_topic_max_message_length`, `purge_topic`, and
 `list_subscriptions`/`unsubscribe`.
+
+Besides a queue, a topic delivers to an ESM bucket (`PROTOCOL_ESM`, one object per message) or an
+email address (`PROTOCOL_EMAIL`), and a filter on the message attributes narrows what arrives:
+
+```rust
+ens.subscribe_with(&SubscribeRequest {
+    protocol: PROTOCOL_EMAIL.into(),
+    filter: BTreeMap::from([("kind".into(), "order|refund".into())]),   // whole-value regex
+    ..SubscribeRequest::new(&topic, "ops@example.com")
+}).await?;
+```
+
+`set_subscription_filter` replaces or (empty) removes a filter; `set_subscription_status` pauses and
+resumes a subscription - what is published while it is `INACTIVE` is not delivered later.
+`list_emails` shows the emails still waiting to be sent, or failed.
 
 `ListTopicsRequest::match_type` says how `prefix` is matched (`MatchType::Prefix`, the default
 when unset, `EndsWith`, `Contains` or `Regex`); the text is taken literally for all but `Regex`,
@@ -256,6 +271,9 @@ Listings of buckets and objects match `prefix` literally from the start by defau
 `ListBucketsRequest::include_internal` lists euclid's internal buckets too (administrators only).
 `create_bucket_with(&CreateBucketRequest { internal: true, .. })` creates a bucket hidden from the
 start. `delete_objects` with no keys sends nothing - to the server that would mean the whole bucket.
+`purge_bucket_matching`, `delete_objects_matching` and `touch_object_matching` take a match type
+too - and refuse a pattern without a text, for the same reason. `download_objects_matching`
+downloads every object whose key matches, keeping the whole key as its path.
 `set_bucket_versioning`/`set_bucket_max_versions` cap the non-current versions kept per key.
 `get_bucket_count(prefix, match_type, include_internal)` counts buckets under the same filter;
 `count_objects_matching` counts objects by prefix or regex (`get_object_count` is the cheap stored
@@ -405,7 +423,13 @@ an application's `euclid/` folder declares. `list_routes(prefix)` lists the sess
 route ID prefix; `list_routes_with(&ListRoutesRequest { .. })` adds a `match_type` (a
 `MatchType`). `list_listeners`
 reports what is configured and, through `serving`, whether anything is bound. Also: `get_route`,
-`delete_route`.
+`get_route_count` (same filter as the listing), `delete_route`.
+
+`RouteRequest::allowed_sources` restricts a route to addresses and CIDR ranges, checked before
+authentication against the connection's own address (behind a proxy, the proxy's).
+`list_allowed_sources`, `add_allowed_sources` and `remove_allowed_sources` change part of the list:
+the first source added closes the route to everybody else, and removing the last one is a 409 unless
+`open` is `true`.
 
 ### EAP applications
 
@@ -431,7 +455,8 @@ deployment, so check its `error`. `update_application` changes only the fields t
 (including `namespace` to move the application and `user` to change its identity); setting any
 of the four resource lists replaces all of them. `redeploy_application` refuses a build
 byte-for-byte identical to the deployed one unless `force: Some(true)`. `list_applications_with`
-takes a `match_type` (a `MatchType`). Also: `copy_application`
+takes a `match_type` (a `MatchType`) and an `application_type`. `list_job_runs` tells when a job
+ran, how long it took and how it ended (`clear_job_history`, `delete_job_run`). Also: `copy_application`
 (promote to another namespace), `scale_application`, `restart_application`/`rebalance_application`,
 log levels, infrastructure and platform declarations (`plan_*` changes nothing), and nodes -
 `drain_node`/`set_node_drained` and `assign_instance` to move a slot by hand. Environment values
@@ -439,6 +464,20 @@ print as `<redacted>` in `Debug`. `EgressLimiter` makes an application's calls t
 wait for a permit from EAP, shared by all its instances - `limiter.run("api.example.com",
 fetch()).await?` - timing out with an `EgressTimeout`, and falling back to local pacing if EAP
 cannot be asked; permits report the `limits` they were decided under.
+
+With the `ws` feature, `tail_logs` returns the last lines each instance wrote and `stream_logs`
+follows them live:
+
+```rust
+let mut logs = eap.stream_logs(&LogsRequest::new("billing")).await?;   // 200 lines of backlog
+while let Some(frame) = logs.next().await {
+    if let LogFrame::Log(batch) = frame? {
+        for entry in batch.entries.iter().filter(|e| e.at_least("warning")) {
+            println!("{:?} {:?}", batch.instance_id, entry.message);
+        }
+    }
+}
+```
 
 ### EMO metrics
 
@@ -586,7 +625,9 @@ emm.create_backup(None).await?;               // runs in the background; see lis
 
 The control actions record desired state; the manager reconciles within a few seconds, so an
 answer describes the pool before the change. Only core modules can be started and stopped here
-(`start_module`/`stop_module`), and `emm` cannot stop itself. Exporting `ekm` requires a passphrase.
+(`start_module`/`stop_module`), and `emm` cannot stop itself. `get_instances`, `get_threads` and
+`get_log_level` read a module's settings back with where each comes from; `get_server_version` is the
+installation's version. Exporting `ekm` requires a passphrase.
 `import_with` checks the document locally first: a sealed one needs its passphrase, a plain one
 must not get one. Passphrases print as `<redacted>` in `Debug`.
 

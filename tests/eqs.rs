@@ -799,3 +799,13 @@ async fn list_messages_filters_bodies_by_regex() {
     assert_eq!(body["matchType"], "regex");
     assert_eq!(response.total, 1);
 }
+
+#[tokio::test]
+async fn set_visibility_uses_the_older_action_name() {
+    let server = MockServer::start().await;
+    let eqs = eqs(&server, true).await;
+    let seen = mount(&server, "set-visibility", json!({})).await;
+
+    eqs.set_visibility("m-1", 60).await.unwrap();
+    assert_eq!(seen.lock().unwrap()[0], json!({ "messageId": "m-1", "visibility": 60 }));
+}

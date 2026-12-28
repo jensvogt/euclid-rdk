@@ -28,9 +28,11 @@ async fn main() -> euclid_rdk::Result<()> {
         if let Some(ern) = &topic.ern {
             for subscription in ens.list_subscriptions(ern).await?.subscriptions {
                 println!(
-                    "    -> {} ({})",
+                    "    -> {} ({}, {}) filter={:?}",
                     subscription.target_ern.as_deref().unwrap_or("-"),
-                    subscription.kind.as_deref().unwrap_or("-")
+                    subscription.kind.as_deref().unwrap_or("-"),
+                    subscription.status.as_deref().unwrap_or("-"),
+                    subscription.filter
                 );
             }
         }

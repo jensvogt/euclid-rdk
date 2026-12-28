@@ -607,6 +607,18 @@ impl Session {
         self.eam_field("create-namespace", &body, "namespace").await
     }
 
+    /// Reads one namespace of an account by name, or by ERN if `name_or_ern` starts with `ern:` (in
+    /// which case `account_id` is not used). A namespace this session's user may not work in is a
+    /// 404, like one that does not exist.
+    pub async fn get_namespace(&self, account_id: &str, name_or_ern: &str) -> Result<Namespace> {
+        let body = if name_or_ern.starts_with("ern:") {
+            json!({ "ern": name_or_ern })
+        } else {
+            json!({ "accountId": account_id, "name": name_or_ern })
+        };
+        self.eam_field("get-namespace", &body, "namespace").await
+    }
+
     /// Lists the namespaces of `request.account_id` (required), filtered by `request.prefix` as
     /// `request.match_type` says.
     ///

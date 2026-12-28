@@ -30,6 +30,23 @@ pub struct Esm {
     transfer_timeout: Duration,
 }
 
+/// Adds the match type of an action that changes many objects at once. A plain prefix match is not
+/// sent, being what every server does without one; a pattern type without a text is refused here as
+/// the server refuses it, since "no text" would otherwise mean the whole bucket.
+fn put_bulk_match(body: &mut Value, prefix: &str, match_type: Option<MatchType>) -> Result<()> {
+    let Some(match_type) = match_type.filter(|m| *m != MatchType::Prefix) else {
+        return Ok(());
+    };
+    if prefix.is_empty() {
+        return Err(Error::invalid(format!(
+            "match type {} needs a non-empty text to match",
+            match_type.wire_value()
+        )));
+    }
+    body["matchType"] = json!(match_type);
+    Ok(())
+}
+
 impl Esm {
     pub(crate) fn new(client: ServiceClient) -> Self {
         Self {
@@ -325,13 +342,26 @@ impl Esm {
 
     /// Deletes every object in the bucket under `prefix` (empty for all), keeping the bucket.
     pub async fn purge_bucket(&self, ern: &str, prefix: &str, run_async: bool) -> Result<PurgeBucketResponse> {
-        let root = self
-            .client
-            .call_value(
-                "purge-bucket",
-                &json!({ "ern": ern, "prefix": prefix, "async": run_async }),
-            )
-            .await?;
+        self.purge_bucket_matching(ern, prefix, None, run_async).await
+    }
+
+    /// [`purge_bucket`](Self::purge_bucket) with `prefix` matched against the keys the way
+    /// `match_type` says; `None` is a plain prefix match.
+    ///
+    /// Any other match type needs a non-empty text: a pattern that went missing on the way must
+    /// not empty the bucket, so it is an [`Error::InvalidArgument`] without sending anything. An
+    /// ESM from before match types ignores the field and deletes what the text matches *as a
+    /// prefix*.
+    pub async fn purge_bucket_matching(
+        &self,
+        ern: &str,
+        prefix: &str,
+        match_type: Option<MatchType>,
+        run_async: bool,
+    ) -> Result<PurgeBucketResponse> {
+        let mut body = json!({ "ern": ern, "prefix": prefix, "async": run_async });
+        put_bulk_match(&mut body, prefix, match_type)?;
+        let root = self.client.call_value("purge-bucket", &body).await?;
         // "count" when the purge ran inline, "objects" when it was taken on.
         let count = root
             .get("count")
@@ -440,6 +470,17 @@ impl Esm {
 
     /// Every object under `prefix`, paging through `list-objects` 1000 at a time in key order.
     pub async fn list_all_objects(&self, bucket_ern: &str, prefix: &str) -> Result<Vec<EsmObject>> {
+        self.list_all_objects_matching(bucket_ern, prefix, None).await
+    }
+
+    /// [`list_all_objects`](Self::list_all_objects) with `prefix` matched the way `match_type`
+    /// says; `None` is a plain prefix match.
+    pub async fn list_all_objects_matching(
+        &self,
+        bucket_ern: &str,
+        prefix: &str,
+        match_type: Option<MatchType>,
+    ) -> Result<Vec<EsmObject>> {
         const PAGE: u64 = 1000;
         let mut objects = Vec::new();
         for page_index in 0.. {
@@ -447,6 +488,7 @@ impl Esm {
                 .list_objects(&ListObjectsRequest {
                     bucket_ern: bucket_ern.into(),
                     prefix: prefix.into(),
+                    match_type,
                     page_size: PAGE,
                     page_index,
                     sort_column: "key".into(),
@@ -562,7 +604,25 @@ impl Esm {
         run_async: bool,
         notify: bool,
     ) -> Result<DeleteObjectsResponse> {
+        self.delete_objects_matching(bucket_ern, prefix, None, run_async, notify)
+            .await
+    }
+
+    /// [`delete_objects_by_prefix`](Self::delete_objects_by_prefix) with `prefix` matched against
+    /// the keys the way `match_type` says; `None` is a plain prefix match. As with
+    /// [`purge_bucket_matching`](Self::purge_bucket_matching), any other match type needs a
+    /// non-empty text, and a server that knows match types echoes the one it used in
+    /// [`match_type`](DeleteObjectsResponse::match_type).
+    pub async fn delete_objects_matching(
+        &self,
+        bucket_ern: &str,
+        prefix: &str,
+        match_type: Option<MatchType>,
+        run_async: bool,
+        notify: bool,
+    ) -> Result<DeleteObjectsResponse> {
         let mut body = json!({ "ern": bucket_ern, "prefix": prefix, "async": run_async });
+        put_bulk_match(&mut body, prefix, match_type)?;
         // Absent means announce; only a silence that was asked for is sent.
         if !notify {
             body["notify"] = json!(false);
@@ -573,7 +633,21 @@ impl Esm {
     /// Re-announces the objects under `prefix` (empty for all) to the bucket's subscribers, as
     /// though they had just been written.
     pub async fn touch_object(&self, bucket_ern: &str, prefix: &str, run_async: bool) -> Result<TouchObjectResponse> {
-        let body = json!({ "ern": bucket_ern, "prefix": prefix, "async": run_async });
+        self.touch_object_matching(bucket_ern, prefix, None, run_async).await
+    }
+
+    /// [`touch_object`](Self::touch_object) with `prefix` matched against the keys the way
+    /// `match_type` says; `None` is a plain prefix match. Any other match type needs a non-empty
+    /// text, as for [`purge_bucket_matching`](Self::purge_bucket_matching).
+    pub async fn touch_object_matching(
+        &self,
+        bucket_ern: &str,
+        prefix: &str,
+        match_type: Option<MatchType>,
+        run_async: bool,
+    ) -> Result<TouchObjectResponse> {
+        let mut body = json!({ "ern": bucket_ern, "prefix": prefix, "async": run_async });
+        put_bulk_match(&mut body, prefix, match_type)?;
         self.client.call("touch-object", &body).await
     }
 

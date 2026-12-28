@@ -236,6 +236,51 @@ pub struct SetLogLevelResponse {
     pub channel: Option<String>,
 }
 
+/// Answer to `get-instances`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GetInstancesResponse {
+    pub name: Option<String>,
+    #[serde(deserialize_with = "lenient_u64")]
+    pub min_instances: u64,
+    #[serde(deserialize_with = "lenient_u64")]
+    pub max_instances: u64,
+    /// Where the floor comes from: `"set-instances"` or `"configuration"`.
+    pub min_instances_source: Option<String>,
+    /// Where the ceiling comes from: `"set-instances"` or `"configuration"`.
+    pub max_instances_source: Option<String>,
+    #[serde(deserialize_with = "lenient_u64")]
+    pub running_instances: u64,
+}
+
+/// Answer to `get-threads`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GetThreadsResponse {
+    pub name: Option<String>,
+    /// The thread count; `None` when nothing sets one and the module picks its own default.
+    pub threads: Option<u64>,
+    /// Where it comes from: `"set-threads"`, `"configuration"` or `"module default"`.
+    pub source: Option<String>,
+    #[serde(deserialize_with = "lenient_u64")]
+    pub running_instances: u64,
+}
+
+/// Answer to `get-log-level`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GetLogLevelResponse {
+    pub name: Option<String>,
+    /// The level set with `set-log-level`; empty when the module is on the configured one.
+    pub log_level: Option<String>,
+    /// The level in force, wherever it comes from.
+    pub effective_level: Option<String>,
+    /// Where the level in force comes from: `"set-log-level"` or `"configuration"`.
+    pub source: Option<String>,
+    /// The log channel the level applies to, e.g. `"module.esm"`.
+    pub channel: Option<String>,
+}
+
 /// Answer to `stop-module` and `start-module`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]

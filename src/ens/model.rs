@@ -4,12 +4,12 @@
 //! the server leaves out reads as `None`/zero instead of failing the whole response.
 
 use crate::MatchType;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub use crate::eam::{Metadata, SortDirection};
-use crate::serde_util::{lenient_string, lenient_u64};
+use crate::serde_util::{lenient_string, lenient_string_map, lenient_u64};
 pub use crate::variant::Variant;
 
 /// The largest message a topic accepts unless configured otherwise: 1 MiB.
@@ -371,8 +371,48 @@ pub struct UpdateMessageBodyResponse {
 // Subscriptions
 // ---------------------------------------------------------------------------------------------
 
-/// What a topic delivers to. `kind` is the delivery protocol; `"SQS"` (an EQS queue) is the only
-/// one so far.
+/// Status of a subscription that is delivered to.
+pub const SUBSCRIPTION_ACTIVE: &str = "ACTIVE";
+
+/// Status of a paused subscription.
+pub const SUBSCRIPTION_INACTIVE: &str = "INACTIVE";
+
+/// What [`Ens::subscribe_with`](super::Ens::subscribe_with) subscribes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscribeRequest {
+    pub topic_ern: String,
+    /// [`PROTOCOL_SQS`](super::PROTOCOL_SQS) by default, [`PROTOCOL_ESM`](super::PROTOCOL_ESM) or
+    /// [`PROTOCOL_EMAIL`](super::PROTOCOL_EMAIL), in any case.
+    pub protocol: String,
+    /// Where messages go: the ERN of a queue or bucket, or an email address.
+    pub target: String,
+    /// Message attribute names, each with the regular expression (Perl syntax, case-sensitive) its
+    /// value has to match as a whole; a message missing one is not delivered. Empty for every
+    /// message - and, when subscribing again, to keep the filter there is. At most 20 attributes
+    /// with patterns up to 1024 bytes.
+    pub filter: BTreeMap<String, String>,
+}
+
+impl Default for SubscribeRequest {
+    fn default() -> Self {
+        Self::new("", "")
+    }
+}
+
+impl SubscribeRequest {
+    /// Subscribes the queue `target` to every message of a topic.
+    pub fn new(topic_ern: impl Into<String>, target: impl Into<String>) -> Self {
+        Self {
+            topic_ern: topic_ern.into(),
+            protocol: super::PROTOCOL_SQS.into(),
+            target: target.into(),
+            filter: BTreeMap::new(),
+        }
+    }
+}
+
+/// What a topic delivers to. `kind` is the delivery protocol: `"SQS"` (an EQS queue), `"ESM"` (a
+/// bucket) or `"EMAIL"` (an address, which `target_ern` then holds).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Subscription {
@@ -381,10 +421,62 @@ pub struct Subscription {
     #[serde(rename = "type")]
     pub kind: Option<String>,
     pub target_ern: Option<String>,
+    /// [`SUBSCRIPTION_ACTIVE`] or [`SUBSCRIPTION_INACTIVE`]; `None` from a server that predates it.
+    pub status: Option<String>,
+    /// The attribute filter messages have to match; empty when every message is delivered.
+    #[serde(deserialize_with = "lenient_string_map")]
+    pub filter: BTreeMap<String, String>,
     #[serde(deserialize_with = "lenient_string")]
     pub created: Option<String>,
     #[serde(deserialize_with = "lenient_string")]
     pub modified: Option<String>,
+}
+
+/// Body of `list-emails`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListEmailsRequest {
+    pub topic_ern: String,
+    /// Only emails in this status - `"PENDING"`, `"SENDING"` or `"FAILED"`; `None` for all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// At most this many, 1..=1000; `None` for the server's default of 100.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
+/// An email a subscription has not delivered.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Email {
+    pub email_id: Option<String>,
+    pub message_id: Option<String>,
+    pub subscription_ern: Option<String>,
+    pub recipient: Option<String>,
+    pub subject: Option<String>,
+    /// `"PENDING"`, `"SENDING"` or `"FAILED"`.
+    pub status: Option<String>,
+    #[serde(deserialize_with = "lenient_u64")]
+    pub attempts: u64,
+    /// Why the last attempt failed; empty before the first.
+    pub last_error: Option<String>,
+    #[serde(deserialize_with = "lenient_string")]
+    pub created: Option<String>,
+    /// When it is tried next; only for a pending one.
+    #[serde(deserialize_with = "lenient_string")]
+    pub next_attempt_at: Option<String>,
+    /// When the record is removed, if it is going to be.
+    #[serde(deserialize_with = "lenient_string")]
+    pub expire_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ListEmailsResponse {
+    pub emails: Vec<Email>,
+    /// How many were returned - not how many there are beyond the limit.
+    #[serde(deserialize_with = "lenient_u64")]
+    pub total: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

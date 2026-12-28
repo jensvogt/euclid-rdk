@@ -460,10 +460,20 @@ impl Eqs {
             .await
     }
 
-    /// Changes how long a received message stays invisible, in seconds from now.
+    /// Changes how long a received message stays invisible, in seconds from now (0..=43200). For a
+    /// message that is not in flight, it is the timeout its next receive gets instead of the
+    /// queue's.
     pub async fn set_message_visibility(&self, message_id: &str, visibility: u64) -> Result<()> {
         let body = json!({ "messageId": message_id, "visibility": visibility });
         self.client.call_unit("set-message-visibility", &body).await
+    }
+
+    /// The same as [`set_message_visibility`](Self::set_message_visibility), under the name the
+    /// action had before [`set_queue_visibility`](Self::set_queue_visibility) existed; the server
+    /// answers both names alike.
+    pub async fn set_visibility(&self, message_id: &str, visibility: u64) -> Result<()> {
+        let body = json!({ "messageId": message_id, "visibility": visibility });
+        self.client.call_unit("set-visibility", &body).await
     }
 
     pub async fn get_message_attribute(&self, message_id: &str, name: &str) -> Result<MessageAttribute> {

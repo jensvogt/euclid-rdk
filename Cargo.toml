@@ -33,8 +33,9 @@ rustls-tls = [
 ]
 # A `metrics` crate recorder that pushes what an application measures to EMO every step.
 metrics = ["dep:metrics", "dep:log", "tokio/rt", "tokio/sync"]
-# The EES WebSocket event stream (`ees::EventStream`, `ees::EventListener`): pushed events instead of
-# polling. Uses the TLS backend chosen above.
+# What the gateway pushes over a WebSocket: the EES event stream (`ees::EventStream`,
+# `ees::EventListener`) instead of polling, and an application's output (`eap::ApplicationLogStream`).
+# Uses the TLS backend chosen above.
 ws = [
     "dep:tokio-tungstenite",
     "futures-util/sink",

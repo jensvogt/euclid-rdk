@@ -11,25 +11,7 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::serde_util::{lenient_string, lenient_u64};
-
-/// Reads a map whose values may be any scalar, as text - Jackson's `asText()` on each value.
-fn lenient_string_map<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
-    Ok(match Option::<Value>::deserialize(d)? {
-        Some(Value::Object(map)) => map
-            .into_iter()
-            .map(|(k, v)| {
-                let text = match v {
-                    Value::String(s) => s,
-                    Value::Null => String::new(),
-                    other => other.to_string(),
-                };
-                (k, text)
-            })
-            .collect(),
-        _ => BTreeMap::new(),
-    })
-}
+use crate::serde_util::{lenient_string, lenient_string_map, lenient_u64};
 
 /// Reads a list whose elements may be any scalar, as text.
 fn lenient_string_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
@@ -577,6 +559,123 @@ pub struct ListApplicationsRequest {
     /// listing did before the field existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub match_type: Option<MatchType>,
+    /// Only applications of this type; `None` for both. [`ApplicationType::Unknown`] is refused
+    /// with 400.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub application_type: Option<ApplicationType>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Job runs
+// ---------------------------------------------------------------------------------------------
+
+/// Body of `list-job-runs`: the runs of one [`ApplicationType::Job`] application, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListJobRunsRequest {
+    pub application_id: String,
+    /// Runs per page; 0 for every run.
+    pub page_size: u64,
+    pub page_index: u64,
+}
+
+impl ListJobRunsRequest {
+    /// The newest 50 runs of `application_id`.
+    pub fn new(application_id: impl Into<String>) -> Self {
+        Self {
+            application_id: application_id.into(),
+            page_size: 50,
+            page_index: 0,
+        }
+    }
+}
+
+/// One run of a job: one process, from its start to its end. A run that failed and was retried is
+/// one row per attempt, all sharing the `instance_id` of the slot they ran in - only `run_id` names
+/// a row.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct JobRun {
+    /// What [`Eap::delete_job_run`](super::Eap::delete_job_run) takes.
+    pub run_id: Option<String>,
+    pub instance_id: Option<String>,
+    /// The worker node it ran on; empty when the manager ran it itself.
+    pub node: Option<String>,
+    pub host: Option<String>,
+    /// The process ID; `-1` if it was never reported.
+    #[serde(deserialize_with = "lenient_i64_or_minus_one")]
+    pub pid: i64,
+    /// `"RUNNING"`, or how it ended: `"COMPLETED"`, `"CRASHED"`, `"OOM_KILLED"`, `"STOPPED"` or
+    /// `"LOST"` (its end was never reported, typically because the worker restarted under it).
+    pub state: Option<String>,
+    #[serde(deserialize_with = "lenient_string")]
+    pub started_at: Option<String>,
+    /// `None` while it runs.
+    #[serde(deserialize_with = "empty_as_none")]
+    pub ended_at: Option<String>,
+    /// How long it ran, or has been running so far, in milliseconds.
+    #[serde(deserialize_with = "lenient_u64")]
+    pub elapsed_ms: u64,
+    /// How the process exited as the worker described it; `None` when nothing was reported.
+    #[serde(deserialize_with = "empty_as_none")]
+    pub exit: Option<String>,
+}
+
+impl Default for JobRun {
+    fn default() -> Self {
+        Self {
+            run_id: None,
+            instance_id: None,
+            node: None,
+            host: None,
+            pid: -1,
+            state: None,
+            started_at: None,
+            ended_at: None,
+            elapsed_ms: 0,
+            exit: None,
+        }
+    }
+}
+
+impl JobRun {
+    /// Whether the run has not ended. Decided by the missing end rather than by `state`, as the
+    /// server decides which runs it refuses to delete.
+    pub fn is_running(&self) -> bool {
+        self.ended_at.is_none()
+    }
+}
+
+/// Answer to `list-job-runs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ListJobRunsResponse {
+    pub application_id: Option<String>,
+    #[serde(rename = "type")]
+    pub application_type: ApplicationType,
+    pub runs: Vec<JobRun>,
+    /// Every run on record, not just this page's.
+    #[serde(deserialize_with = "lenient_u64")]
+    pub total: u64,
+}
+
+/// Answer to `clear-job-history`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClearJobHistoryResponse {
+    pub application_id: Option<String>,
+    #[serde(deserialize_with = "lenient_u64")]
+    pub removed: u64,
+}
+
+/// Answer to `delete-job-run`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DeleteJobRunResponse {
+    pub application_id: Option<String>,
+    pub run_id: Option<String>,
+    #[serde(deserialize_with = "lenient_bool")]
+    pub deleted: bool,
 }
 
 /// Answer to `restart-application`.

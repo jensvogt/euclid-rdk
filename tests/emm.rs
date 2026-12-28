@@ -511,3 +511,49 @@ async fn a_non_admin_gets_a_403_service_error() {
     assert_eq!(err.status(), Some(403));
     assert!(matches!(err, Error::Service { .. }));
 }
+
+#[tokio::test]
+async fn reads_the_version_and_what_a_module_runs_with() {
+    let server = MockServer::start().await;
+    let emm = emm(&server, true).await;
+    mount(&server, "get-server-version", json!({ "version": "1.4.2" })).await;
+    let instances = mount(
+        &server,
+        "get-instances",
+        json!({ "name": "esm", "minInstances": 1, "maxInstances": 4, "minInstancesSource": "configuration",
+                "maxInstancesSource": "set-instances", "runningInstances": 2 }),
+    )
+    .await;
+    mount(
+        &server,
+        "get-threads",
+        json!({ "name": "esm", "threads": null, "source": "module default", "runningInstances": 2 }),
+    )
+    .await;
+    mount(
+        &server,
+        "get-log-level",
+        json!({ "name": "esm", "logLevel": "", "effectiveLevel": "info", "source": "configuration",
+                "channel": "module.esm" }),
+    )
+    .await;
+
+    assert_eq!(emm.get_server_version().await.unwrap(), "1.4.2");
+
+    let limits = emm.get_instances("ESM").await.unwrap();
+    assert_eq!(body(&instances), json!({ "name": "ESM" }));
+    assert_eq!(
+        (limits.min_instances, limits.max_instances, limits.running_instances),
+        (1, 4, 2)
+    );
+    assert_eq!(limits.min_instances_source.as_deref(), Some("configuration"));
+    assert_eq!(limits.max_instances_source.as_deref(), Some("set-instances"));
+
+    let threads = emm.get_threads("esm").await.unwrap();
+    assert_eq!(threads.threads, None);
+    assert_eq!(threads.source.as_deref(), Some("module default"));
+
+    let level = emm.get_log_level("esm").await.unwrap();
+    assert_eq!(level.log_level.as_deref(), Some(""));
+    assert_eq!(level.effective_level.as_deref(), Some("info"));
+}

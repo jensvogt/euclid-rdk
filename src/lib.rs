@@ -44,6 +44,8 @@ mod match_type;
 mod serde_util;
 mod service;
 mod variant;
+#[cfg(feature = "ws")]
+mod ws;
 
 pub use ead::Ead;
 pub use eag::Eag;

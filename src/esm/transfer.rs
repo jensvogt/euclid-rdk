@@ -440,7 +440,50 @@ impl Esm {
         recursive: bool,
         options: &TransferOptions,
     ) -> Result<Vec<PathBuf>> {
-        let directory = directory.as_ref();
+        let objects = self.list_all_objects(bucket_ern, prefix).await?;
+        let keys = objects.into_iter().filter_map(|o| o.key).filter_map(|key| {
+            let remainder = key.strip_prefix(prefix).unwrap_or(&key).to_owned();
+            (recursive || !remainder.contains('/')).then_some((key, remainder))
+        });
+        self.download_keys(bucket_ern, directory.as_ref(), keys, options).await
+    }
+
+    /// Downloads every object whose key matches `text` the way `match_type` says - all the keys
+    /// ending in `.csv`, or matching a regular expression - into `directory`.
+    ///
+    /// A pattern has no prefix to take off, so each file lands at its whole key below `directory`.
+    /// An empty `text` is an [`Error::InvalidArgument`]; [`download_bucket`](Self::download_bucket)
+    /// downloads everything. A key whose path would escape `directory` (`..`) is refused rather
+    /// than written.
+    pub async fn download_objects_matching(
+        &self,
+        bucket_ern: &str,
+        directory: impl AsRef<Path>,
+        text: &str,
+        match_type: MatchType,
+        options: &TransferOptions,
+    ) -> Result<Vec<PathBuf>> {
+        if text.is_empty() {
+            return Err(Error::invalid("the text to match keys against must not be empty"));
+        }
+        let objects = self
+            .list_all_objects_matching(bucket_ern, text, Some(match_type))
+            .await?;
+        let keys = objects.into_iter().filter_map(|o| o.key).map(|key| {
+            let path = key.clone();
+            (key, path)
+        });
+        self.download_keys(bucket_ern, directory.as_ref(), keys, options).await
+    }
+
+    /// Downloads each `(key, relative path)` into `directory`, creating it.
+    async fn download_keys(
+        &self,
+        bucket_ern: &str,
+        directory: &Path,
+        keys: impl Iterator<Item = (String, String)>,
+        options: &TransferOptions,
+    ) -> Result<Vec<PathBuf>> {
         let root = if directory.is_absolute() {
             directory.to_path_buf()
         } else {
@@ -454,13 +497,8 @@ impl Esm {
         };
 
         let mut written = Vec::new();
-        for object in self.list_all_objects(bucket_ern, prefix).await? {
-            let key = object.key.unwrap_or_default();
-            let remainder = key.strip_prefix(prefix).unwrap_or(&key);
-            if !recursive && remainder.contains('/') {
-                continue;
-            }
-            let Some(file) = safe_join(&root, remainder) else {
+        for (key, relative) in keys {
+            let Some(file) = safe_join(&root, &relative) else {
                 return Err(Error::invalid(format!(
                     "refusing key '{key}': its path would escape {}",
                     root.display()

@@ -15,21 +15,16 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Map, Value};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::model::DeliveryMode;
-use crate::auth::sigv4;
 use crate::service::{Identity, ServiceClient};
-use crate::{Error, Result};
+use crate::ws::{self, io_error, PING_INTERVAL};
+use crate::Result;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ACK_TIMEOUT: Duration = Duration::from_secs(3);
-/// Comfortably inside the gateway's idle timeout (300 s by default); the gateway does not ping.
-const PING_INTERVAL: Duration = Duration::from_secs(60);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 const ACTION: &str = "event-stream";
@@ -429,25 +424,15 @@ impl Inner {
             return Err(io_error("event stream is closed"));
         }
 
-        let url = websocket_url(&self.base_url);
-        let mut request = url
-            .as_str()
-            .into_client_request()
-            .map_err(|e| io_error(format!("invalid event stream URL {url}: {e}")))?;
-        for (name, value) in self.handshake_headers() {
-            let name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|e| Error::invalid(format!("invalid header name {name:?}: {e}")))?;
-            let value =
-                HeaderValue::from_str(&value).map_err(|e| Error::invalid(format!("invalid header value: {e}")))?;
-            request.headers_mut().insert(name, value);
-        }
-
-        let connecting = open_socket(request, self.ca_cert_path.as_deref());
-        let (socket, _) = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
-            Ok(Ok(connected)) => connected,
-            Ok(Err(e)) => return Err(e.into_error(&url)),
-            Err(_) => return Err(io_error(format!("timed out connecting event stream to {url}"))),
-        };
+        let socket = ws::connect(&ws::Handshake {
+            base_url: &self.base_url,
+            identity: &self.identity,
+            target: &self.target,
+            action: ACTION,
+            ca_cert_path: self.ca_cert_path.as_deref(),
+            what: "event stream",
+        })
+        .await?;
 
         let (mut sink, mut source) = socket.split();
         let (sender, mut outbox) = mpsc::unbounded_channel::<Message>();
@@ -570,59 +555,6 @@ impl Inner {
         lock(&self.listeners).iter().map(|(_, l)| Arc::clone(l)).collect()
     }
 
-    /// Routing headers plus authentication. The handshake is a `GET` with no body, so it is signed
-    /// as one - distinct from the `POST` signing of the action calls.
-    fn handshake_headers(&self) -> Vec<(String, String)> {
-        let id = &self.identity;
-        let mut headers: Vec<(String, String)> = Vec::new();
-        if let Some(v) = &id.region {
-            headers.push(("x-euclid-region".into(), v.clone()));
-        }
-        if let Some(v) = &id.account_id {
-            headers.push(("x-euclid-account-id".into(), v.clone()));
-        }
-        if let Some(v) = &id.user_id {
-            headers.push(("x-euclid-user-id".into(), v.clone()));
-        }
-        // The gateway reads the namespace from the handshake and scopes the connection's
-        // subscriptions with it.
-        if let Some(v) = id.namespace.as_deref().filter(|n| !n.is_empty()) {
-            headers.push(("x-euclid-namespace".into(), v.to_owned()));
-        }
-
-        let key = match (id.access_key_id.as_deref(), id.secret_access_key.as_deref()) {
-            (Some(k), Some(s)) if !k.is_empty() && !s.is_empty() => Some((k, s)),
-            _ => None,
-        };
-        match key {
-            Some((key_id, secret)) => {
-                let host = authority(&self.base_url);
-                let mut signable: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
-                signable.push(("host", &host));
-                signable.push(("x-euclid-target", &self.target));
-                signable.push(("x-euclid-action", ACTION));
-                let signature = sigv4::sign(
-                    "GET",
-                    "/",
-                    &signable,
-                    b"",
-                    key_id,
-                    secret,
-                    id.region.as_deref().unwrap_or_default(),
-                    &self.target,
-                    &sigv4::amz_date_now(),
-                );
-                headers.push(("x-amz-date".into(), signature.amz_date));
-                headers.push(("x-amz-content-sha256".into(), signature.content_sha256));
-                headers.push(("authorization".into(), signature.authorization));
-            }
-            None => headers.push(("authorization".into(), format!("Bearer {}", id.token))),
-        }
-        headers.push(("x-euclid-target".into(), self.target.clone()));
-        headers.push(("x-euclid-action".into(), ACTION.into()));
-        headers
-    }
-
     fn handle_frame(&self, frame: &str) {
         let Ok(root) = serde_json::from_str::<Value>(frame) else {
             return;
@@ -707,24 +639,6 @@ fn build_control_frame(
     Value::Object(frame).to_string()
 }
 
-fn websocket_url(base_url: &str) -> String {
-    let url = if let Some(rest) = base_url.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = base_url.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        base_url.to_owned()
-    };
-    format!("{url}/")
-}
-
-/// `host[:port]` as written in the base URL - what the WebSocket client puts in the Host header.
-fn authority(base_url: &str) -> String {
-    let rest = base_url.split_once("://").map_or(base_url, |(_, rest)| rest);
-    let authority = rest.split('/').next().unwrap_or_default();
-    authority.rsplit('@').next().unwrap_or_default().to_owned()
-}
-
 fn matches_filter(body: &Value, filter: &BTreeMap<String, String>) -> bool {
     filter.iter().all(|(key, expected)| match body.get(key) {
         None => false,
@@ -752,111 +666,8 @@ fn as_u64(value: &Value) -> Option<u64> {
         .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
 }
 
-fn io_error(message: impl Into<String>) -> Error {
-    Error::Io(std::io::Error::other(message.into()))
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-type Handshake = (Socket, tokio_tungstenite::tungstenite::handshake::client::Response);
-
-/// Why a connection attempt failed: the TLS setup, or the handshake itself.
-enum OpenError {
-    Setup(Error),
-    Handshake(tokio_tungstenite::tungstenite::Error),
-}
-
-impl OpenError {
-    fn into_error(self, url: &str) -> Error {
-        match self {
-            OpenError::Setup(e) => e,
-            OpenError::Handshake(e) => io_error(format!("failed to connect event stream to {url}: {e}")),
-        }
-    }
-}
-
-/// Opens the connection, for `wss://` with the system/webpki roots plus the session's extra CA
-/// certificate - the same trust the HTTP client has.
-#[cfg(any(feature = "native-tls", feature = "rustls-tls"))]
-async fn open_socket(
-    request: tokio_tungstenite::tungstenite::handshake::client::Request,
-    ca_cert_path: Option<&std::path::Path>,
-) -> std::result::Result<Handshake, OpenError> {
-    let connector = tls_connector(ca_cert_path).map_err(OpenError::Setup)?;
-    tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector))
-        .await
-        .map_err(OpenError::Handshake)
-}
-
-/// Without a TLS feature only `ws://` works.
-#[cfg(not(any(feature = "native-tls", feature = "rustls-tls")))]
-async fn open_socket(
-    request: tokio_tungstenite::tungstenite::handshake::client::Request,
-    _ca_cert_path: Option<&std::path::Path>,
-) -> std::result::Result<Handshake, OpenError> {
-    tokio_tungstenite::connect_async_with_config(request, None, false)
-        .await
-        .map_err(OpenError::Handshake)
-}
-
-#[cfg(feature = "native-tls")]
-fn tls_connector(ca_cert_path: Option<&std::path::Path>) -> Result<tokio_tungstenite::Connector> {
-    let mut builder = native_tls::TlsConnector::builder();
-    if let Some(path) = ca_cert_path {
-        let pem = std::fs::read(path)?;
-        for block in pem_blocks(&pem) {
-            let cert = native_tls::Certificate::from_pem(block.as_bytes())
-                .map_err(|e| io_error(format!("invalid CA certificate {}: {e}", path.display())))?;
-            builder.add_root_certificate(cert);
-        }
-    }
-    let connector = builder
-        .build()
-        .map_err(|e| io_error(format!("TLS setup failed: {e}")))?;
-    Ok(tokio_tungstenite::Connector::NativeTls(connector))
-}
-
-#[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
-fn tls_connector(ca_cert_path: Option<&std::path::Path>) -> Result<tokio_tungstenite::Connector> {
-    use rustls_pki_types::pem::PemObject;
-    use rustls_pki_types::CertificateDer;
-
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Some(path) = ca_cert_path {
-        let pem = std::fs::read(path)?;
-        for cert in CertificateDer::pem_slice_iter(&pem) {
-            let cert = cert.map_err(|e| io_error(format!("invalid CA certificate {}: {e}", path.display())))?;
-            roots
-                .add(cert)
-                .map_err(|e| io_error(format!("invalid CA certificate {}: {e}", path.display())))?;
-        }
-    }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| io_error(format!("TLS setup failed: {e}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
-}
-
-#[cfg(feature = "native-tls")]
-fn pem_blocks(pem: &[u8]) -> Vec<String> {
-    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
-    const END: &str = "-----END CERTIFICATE-----";
-    let text = String::from_utf8_lossy(pem);
-    let mut blocks = Vec::new();
-    let mut rest = text.as_ref();
-    while let Some(start) = rest.find(BEGIN) {
-        let Some(end) = rest[start..].find(END) else { break };
-        let end = start + end + END.len();
-        blocks.push(rest[start..end].to_owned());
-        rest = &rest[end..];
-    }
-    blocks
 }
 
 #[cfg(test)]
@@ -886,14 +697,6 @@ mod tests {
             attach,
             json!({"type": "subscribe", "id": "2", "name": "n", "mode": "live"})
         );
-    }
-
-    #[test]
-    fn urls_and_authority() {
-        assert_eq!(websocket_url("https://h:5566"), "wss://h:5566/");
-        assert_eq!(websocket_url("http://h"), "ws://h/");
-        assert_eq!(authority("https://h:5566"), "h:5566");
-        assert_eq!(authority("https://u@h/x"), "h");
     }
 
     #[test]
